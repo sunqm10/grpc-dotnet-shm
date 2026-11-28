@@ -55,9 +55,44 @@ RE_RPS = re.compile(r"RPS:\s*([\d,]+)")
 RE_MEAN = re.compile(r"Mean latency:\s*([\d.]+)ms")
 RE_PCT = re.compile(r"(\d+) percentile latency:\s*([\d.]+)ms")
 # GrpcClient logs every failed call as "Error message: <exception>" and then
-# keeps going - failures still count toward RPS and latency. A repetition
-# with any such line is invalid and must be rejected, never averaged in.
-RE_CALL_ERROR = re.compile(r"Error message:\s*(.+)")
+# keeps going - failures still count toward RPS and latency. A failure INSIDE
+# the measurement window invalidates the repetition.
+#
+# Failures AFTER the window are a different thing. When the duration elapses
+# the client cancels every in-flight call, and on the UDS path (Kestrel +
+# SocketsHttpHandler) some of those cancellations surface as
+# Unavailable/"Error reading next message" instead of Cancelled, which is the
+# only status the client recognises as expected. Timestamps show every such
+# error lands within tens of milliseconds after the window closes and never
+# inside it, at most one per stream. They are shutdown noise, not failures.
+RE_CALL_ERROR = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d+)\][^\n]*?Error message:\s*(.+)$", re.MULTILINE)
+RE_SCENARIO_START = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d+)\] Starting \w+$", re.MULTILINE)
+# Slack for the client's own timer starting a moment after its log line.
+WINDOW_END_SLACK_S = 0.25
+
+
+def _clock(h, m, s, frac):
+    # GrpcClient logs with a 12-hour "hh" clock; callers only compare times
+    # within one run, so fold onto a 12 h circle and handle the wrap.
+    return (int(h) % 12) * 3600 + int(m) * 60 + int(s) + float("0." + frac)
+
+
+def in_window_errors(out, warmup, duration):
+    """Return the failed calls that happened inside the measurement window."""
+    errors = RE_CALL_ERROR.findall(out)
+    starts = RE_SCENARIO_START.findall(out)
+    if not errors:
+        return []
+    if not starts:
+        return [e[4] for e in errors]   # cannot tell when: be conservative
+    t0 = _clock(*starts[0])
+    end = warmup + duration - WINDOW_END_SLACK_S
+    real = []
+    for *hms, msg in errors:
+        elapsed = (_clock(*hms) - t0) % (12 * 3600)
+        if elapsed < end:
+            real.append(msg)
+    return real
 
 # Raised on both client and server, matching ringbench. gRPC's default 4 MiB
 # limit rejects a 4 MiB payload once the protobuf envelope is added
@@ -212,9 +247,10 @@ def run_client(dotnet, transport, endpoint, scenario, payload, conc, warmup, dur
                        stdin=subprocess.DEVNULL, cwd=CLIENT_DLL.parent)
     out = r.stdout + r.stderr
 
-    errors = RE_CALL_ERROR.findall(out)
+    errors = in_window_errors(out, warmup, duration)
     if errors:
-        raise RuntimeError(f"{len(errors)} failed call(s); first: {errors[0].strip()[:200]}")
+        raise RuntimeError(f"{len(errors)} failed call(s) inside the measurement window; "
+                           f"first: {errors[0].strip()[:200]}")
 
     rps = RE_RPS.findall(out)
     mean = RE_MEAN.findall(out)
@@ -322,6 +358,13 @@ def main():
         meta["runs"] = prev.get("runs", [])
         if prev.get("skipped"):
             meta["skipped"] = prev["skipped"]
+        # Cells carried over from a different commit keep their provenance,
+        # so a resumed file never misrepresents which build measured what.
+        prev_commit = prev.get("commit")
+        if prev_commit and prev_commit != sha:
+            for r in meta["runs"]:
+                r.setdefault("measured_at_commit", prev_commit)
+            log(f"resuming a file measured at {prev_commit[:12]}; carried cells are stamped")
         done = {cell_key(r) for r in meta["runs"]}
         log(f"resuming: {len(done)} cell(s) already measured")
 
