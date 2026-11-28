@@ -1053,11 +1053,20 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
             // a higher value is requested (e.g. --jumbo32 = 32 MiB).
             // SHM bypasses this cap via SHM_INITIAL_WINDOW env var.
             const int H2WindowMax = 16 * 1024 * 1024;
-            var winBytes = ShmBenchConfig.WindowOverrideBytes.HasValue
-                ? Math.Min(ShmBenchConfig.WindowOverrideBytes.Value, H2WindowMax)
-                : (128 * 1024 * 1024);
-            k.Limits.Http2.InitialConnectionWindowSize = winBytes;
-            k.Limits.Http2.InitialStreamWindowSize = winBytes;
+            // Without an explicit override (the tuned arm) leave Kestrel at
+            // its own defaults. This used to fall back to 128 MiB, which is
+            // not a Kestrel default at all and, on Windows, DOUBLED small-
+            // message UDS latency (unary 1 B: 406 us vs 213 us at 65535 and
+            // 205 us in the upstream perf app). That inflated every tuned-arm
+            // SHM speedup on Windows ~2x and contradicted the contract's
+            // definition of tuned as "each side at its defaults". Linux was
+            // unaffected (465 / 473 / 462 us).
+            if (ShmBenchConfig.WindowOverrideBytes.HasValue)
+            {
+                var winBytes = Math.Min(ShmBenchConfig.WindowOverrideBytes.Value, H2WindowMax);
+                k.Limits.Http2.InitialConnectionWindowSize = winBytes;
+                k.Limits.Http2.InitialStreamWindowSize = winBytes;
+            }
             // Raise the per-connection stream cap so the concurrent
             // matrix (up to 1000 simultaneous streams) fits in one
             // HTTP/2 connection. Kestrel's default 100 would queue the
@@ -1110,11 +1119,20 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
             // for full rationale; --jumbo32 transparently downgrades
             // UDS/TCP to this max while SHM keeps full window).
             const int H2WindowMax = 16 * 1024 * 1024;
-            var winBytes = ShmBenchConfig.WindowOverrideBytes.HasValue
-                ? Math.Min(ShmBenchConfig.WindowOverrideBytes.Value, H2WindowMax)
-                : (128 * 1024 * 1024);
-            k.Limits.Http2.InitialConnectionWindowSize = winBytes;
-            k.Limits.Http2.InitialStreamWindowSize = winBytes;
+            // Without an explicit override (the tuned arm) leave Kestrel at
+            // its own defaults. This used to fall back to 128 MiB, which is
+            // not a Kestrel default at all and, on Windows, DOUBLED small-
+            // message UDS latency (unary 1 B: 406 us vs 213 us at 65535 and
+            // 205 us in the upstream perf app). That inflated every tuned-arm
+            // SHM speedup on Windows ~2x and contradicted the contract's
+            // definition of tuned as "each side at its defaults". Linux was
+            // unaffected (465 / 473 / 462 us).
+            if (ShmBenchConfig.WindowOverrideBytes.HasValue)
+            {
+                var winBytes = Math.Min(ShmBenchConfig.WindowOverrideBytes.Value, H2WindowMax);
+                k.Limits.Http2.InitialConnectionWindowSize = winBytes;
+                k.Limits.Http2.InitialStreamWindowSize = winBytes;
+            }
             // See TCP server above — 1000-stream concurrent matrix
             // requires a high per-connection stream cap.
             k.Limits.Http2.MaxStreamsPerConnection = 10_000;
