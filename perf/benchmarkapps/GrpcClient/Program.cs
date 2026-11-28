@@ -94,6 +94,7 @@ class Program
         var streamsOption = new Option<int>("--streams") { DefaultValueFactory = (r) => 1, Description = "Maximum concurrent streams per connection" };
         var enableCertAuthOption = new Option<bool>("--enableCertAuth") { DefaultValueFactory = (r) => false, Description = "Flag indicating whether client sends a client certificate" };
         var deadlineOption = new Option<int>("--deadline") { Description = "Duration of deadline in seconds" };
+        var maxMessageSizeOption = new Option<int?>("--maxMessageSize") { Description = "Max send/receive message size in bytes (default: gRPC's 4 MiB)" };
         var winHttpHandlerOption = new Option<bool>("--winhttphandler") { DefaultValueFactory = (r) => false, Description = "Whether to use WinHttpHandler with Grpc.Net.Client" };
 
         var rootCommand = new RootCommand();
@@ -115,6 +116,7 @@ class Program
         rootCommand.Add(streamsOption);
         rootCommand.Add(enableCertAuthOption);
         rootCommand.Add(deadlineOption);
+        rootCommand.Add(maxMessageSizeOption);
         rootCommand.Add(winHttpHandlerOption);
 
         rootCommand.SetAction(async (ParseResult context) =>
@@ -138,6 +140,7 @@ class Program
             _options.Streams = context.GetValue(streamsOption);
             _options.EnableCertAuth = context.GetValue(enableCertAuthOption);
             _options.Deadline = context.GetValue(deadlineOption);
+            _options.MaxMessageSize = context.GetValue(maxMessageSizeOption);
             _options.WinHttpHandler = context.GetValue(winHttpHandlerOption);
 
             var runtimeVersion = typeof(object).GetTypeInfo().Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "Unknown";
@@ -497,12 +500,21 @@ class Program
                     : null;
 
                 var httpMessageHandler = CreateMessageHandler();
-                return GrpcChannel.ForAddress(address, new GrpcChannelOptions
+                var channelOptions = new GrpcChannelOptions
                 {
                     HttpHandler = httpMessageHandler,
                     LoggerFactory = _loggerFactory,
                     HttpVersion = versionOverride
-                });
+                };
+                // gRPC's default 4 MiB limit rejects a 4 MiB payload once the
+                // protobuf envelope is added (4194319 > 4194304), so large-payload
+                // benchmarks must raise it. Unset keeps the upstream default.
+                if (_options.MaxMessageSize is int max)
+                {
+                    channelOptions.MaxReceiveMessageSize = max;
+                    channelOptions.MaxSendMessageSize = max;
+                }
+                return GrpcChannel.ForAddress(address, channelOptions);
         }
     }
 

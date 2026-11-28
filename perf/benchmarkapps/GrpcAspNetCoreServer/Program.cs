@@ -36,21 +36,22 @@ public class Program
         // listener alongside it. Service methods are mapped by hand because
         // MapGrpcService routes through ASP.NET Core endpoints, which the shared
         // memory server does not use.
-        var shmSegmentName = GetShmSegmentName(args);
+        var shmSegmentName = GetArg(args, "--shmSegmentName");
         if (!string.IsNullOrEmpty(shmSegmentName))
         {
-            RunSharedMemoryServerAsync(shmSegmentName!).GetAwaiter().GetResult();
+            int? maxMessageSize = int.TryParse(GetArg(args, "--maxMessageSize"), out var max) ? max : null;
+            RunSharedMemoryServerAsync(shmSegmentName!, maxMessageSize).GetAwaiter().GetResult();
             return;
         }
 
         CreateHostBuilder(args).Build().Run();
     }
 
-    private static string? GetShmSegmentName(string[] args)
+    private static string? GetArg(string[] args, string name)
     {
         for (var i = 0; i < args.Length; i++)
         {
-            if (string.Equals(args[i], "--shmSegmentName", StringComparison.OrdinalIgnoreCase) &&
+            if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
                 i + 1 < args.Length)
             {
                 return args[i + 1];
@@ -59,7 +60,7 @@ public class Program
         return null;
     }
 
-    private static async Task RunSharedMemoryServerAsync(string segmentName)
+    private static async Task RunSharedMemoryServerAsync(string segmentName, int? maxMessageSize)
     {
         // Both the data segment and its control segment must be removed, before
         // and after: leaving "<name>_ctl" behind leaks it.
@@ -67,7 +68,12 @@ public class Program
         Grpc.Net.SharedMemory.Segment.TryRemoveSegment(segmentName + "_ctl");
 
         var service = new BenchmarkServiceImpl();
-        await using var server = new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName);
+        // Same opt-in limit as the Kestrel path (Startup.ConfigureServices), so
+        // the two transports reject or accept exactly the same messages.
+        await using var server = maxMessageSize is int max
+            ? new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName,
+                maxReceiveMessageSize: max, maxSendMessageSize: max)
+            : new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName);
 
         const string prefix = "/grpc.testing.BenchmarkService/";
         server

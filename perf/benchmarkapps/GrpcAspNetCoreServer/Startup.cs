@@ -41,6 +41,15 @@ public class Startup
         {
             // Small performance benefit to not add catch-all routes to handle UNIMPLEMENTED for unknown services
             o.IgnoreUnknownServices = true;
+
+            // Opt-in: gRPC's default 4 MiB limit rejects a 4 MiB payload once the
+            // protobuf envelope is added. Must match the shared memory server's
+            // limit (Program.RunSharedMemoryServerAsync) for a fair comparison.
+            if (int.TryParse(_config["maxMessageSize"], out var max))
+            {
+                o.MaxReceiveMessageSize = max;
+                o.MaxSendMessageSize = max;
+            }
         });
         services.Configure<RouteOptions>(c =>
         {

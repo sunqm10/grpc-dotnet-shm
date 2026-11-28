@@ -54,7 +54,16 @@ SCENARIOS = {"unary": "unary", "streaming": "pingpongstreaming"}
 RE_RPS = re.compile(r"RPS:\s*([\d,]+)")
 RE_MEAN = re.compile(r"Mean latency:\s*([\d.]+)ms")
 RE_PCT = re.compile(r"(\d+) percentile latency:\s*([\d.]+)ms")
-RE_ERRORS = re.compile(r"Bad responses:\s*(\d+)|errors?[:=]\s*(\d+)", re.IGNORECASE)
+# GrpcClient logs every failed call as "Error message: <exception>" and then
+# keeps going - failures still count toward RPS and latency. A repetition
+# with any such line is invalid and must be rejected, never averaged in.
+RE_CALL_ERROR = re.compile(r"Error message:\s*(.+)")
+
+# Raised on both client and server, matching ringbench. gRPC's default 4 MiB
+# limit rejects a 4 MiB payload once the protobuf envelope is added
+# (4194319 > 4194304), which would otherwise make every 4 MiB cell a
+# fast-failing loop that looks like impossibly high throughput.
+MAX_MESSAGE_BYTES = 512 * 1024 * 1024
 
 # Server readiness markers.
 READY_SHM = "SHM gRPC server listening on segment"
@@ -133,14 +142,15 @@ def cleanup_shm(segment):
 
 
 def start_server(dotnet, transport, endpoint, ready_timeout=60):
+    limit = ["--maxMessageSize", str(MAX_MESSAGE_BYTES)]
     if transport == "shm":
-        args = [dotnet, str(SERVER_DLL), "--shmSegmentName", endpoint]
+        args = [dotnet, str(SERVER_DLL), "--shmSegmentName", endpoint] + limit
         markers = (READY_SHM,)
     elif transport == "uds":
         p = uds_path(endpoint)
         if p.exists():
             p.unlink()
-        args = [dotnet, str(SERVER_DLL), "--protocol", "h2c", "--udsFileName", endpoint]
+        args = [dotnet, str(SERVER_DLL), "--protocol", "h2c", "--udsFileName", endpoint] + limit
         markers = READY_UDS
     else:
         raise ValueError(transport)
@@ -193,13 +203,18 @@ def run_client(dotnet, transport, endpoint, scenario, payload, conc, warmup, dur
             "--url", "http://localhost:5000", "--protocol", "h2c",
             "--scenario", scenario, "-c", "1", "--streams", str(conc),
             "-w", str(warmup), "-d", str(duration), "--latency",
-            "--requestSize", str(payload), "--responseSize", str(payload)]
+            "--requestSize", str(payload), "--responseSize", str(payload),
+            "--maxMessageSize", str(MAX_MESSAGE_BYTES)]
     args += ["--shmSegmentName", endpoint] if transport == "shm" else ["--udsFileName", endpoint]
 
     budget = (warmup + duration) * 3 + 120
     r = subprocess.run(args, capture_output=True, text=True, timeout=budget,
                        stdin=subprocess.DEVNULL, cwd=CLIENT_DLL.parent)
     out = r.stdout + r.stderr
+
+    errors = RE_CALL_ERROR.findall(out)
+    if errors:
+        raise RuntimeError(f"{len(errors)} failed call(s); first: {errors[0].strip()[:200]}")
 
     rps = RE_RPS.findall(out)
     mean = RE_MEAN.findall(out)
@@ -297,6 +312,7 @@ def main():
         "arm": "tuned",   # upstream apps run transport defaults; no fair arm
         "process_model": "separate",
         "concurrency_model": "1 connection x N streams (GrpcClient -c 1 --streams N)",
+        "max_message_bytes": MAX_MESSAGE_BYTES,
         "runs": [], "complete": False,
     }
 
