@@ -1,7 +1,7 @@
 {
   "schema": "grfc-g3-bench-v1",
   "lang": "dotnet",
-  "commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5",
+  "commit": "f67301124a0cd5a123330bb009d177cd40a85c7a",
   "dirty": false,
   "toolchain": ".NET 10.0.15 / .NET 10.0.15",
   "os": "windows",
@@ -33,7 +33,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 843316
+      "ops_total": 843316,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -56,7 +57,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 3272535
+      "ops_total": 3272535,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -79,7 +81,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 12118918
+      "ops_total": 12118918,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -102,7 +105,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 844163
+      "ops_total": 844163,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -125,7 +129,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 3297657
+      "ops_total": 3297657,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -148,7 +153,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 11737784
+      "ops_total": 11737784,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -171,7 +177,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 779228
+      "ops_total": 779228,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -194,7 +201,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 3076042
+      "ops_total": 3076042,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -217,7 +225,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 9501639
+      "ops_total": 9501639,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -240,7 +249,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 639175
+      "ops_total": 639175,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -263,7 +273,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 2720039
+      "ops_total": 2720039,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -286,7 +297,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 4256775
+      "ops_total": 4256775,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -309,7 +321,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 548258
+      "ops_total": 548258,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -332,7 +345,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1379440
+      "ops_total": 1379440,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -355,7 +369,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1200396
+      "ops_total": 1200396,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -378,7 +393,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 214950
+      "ops_total": 214950,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -401,7 +417,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 365976
+      "ops_total": 365976,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -424,7 +441,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 296510
+      "ops_total": 296510,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -447,7 +465,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 33516
+      "ops_total": 33516,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -470,7 +489,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 15059
+      "ops_total": 15059,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -493,7 +513,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 47274
+      "ops_total": 47274,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -516,7 +537,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1189830
+      "ops_total": 1189830,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -539,7 +561,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 5028330
+      "ops_total": 5028330,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -562,7 +585,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 31767772
+      "ops_total": 31767772,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -585,7 +609,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1180832
+      "ops_total": 1180832,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -608,7 +633,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 4883015
+      "ops_total": 4883015,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -631,7 +657,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 30151958
+      "ops_total": 30151958,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -654,7 +681,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1004362
+      "ops_total": 1004362,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -677,7 +705,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 4186623
+      "ops_total": 4186623,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -700,7 +729,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 19952052
+      "ops_total": 19952052,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -723,7 +753,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 828718
+      "ops_total": 828718,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -746,7 +777,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 3284770
+      "ops_total": 3284770,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -769,7 +801,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 5855923
+      "ops_total": 5855923,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -792,7 +825,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 556356
+      "ops_total": 556356,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -815,7 +849,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1660406
+      "ops_total": 1660406,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -838,7 +873,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 1493001
+      "ops_total": 1493001,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -861,7 +897,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 228267
+      "ops_total": 228267,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -884,7 +921,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 344044
+      "ops_total": 344044,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -907,7 +945,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 244378
+      "ops_total": 244378,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -930,7 +969,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 33473
+      "ops_total": 33473,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -953,7 +993,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 40309
+      "ops_total": 40309,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "streaming",
@@ -976,7 +1017,8 @@
       "ring_bytes": 67108864,
       "stream_window_bytes": 33554432,
       "max_frame_bytes": 22369621,
-      "ops_total": 55469
+      "ops_total": 55469,
+      "measured_at_commit": "763eb504b9d88ae5c9da07cb42f5c22e6bf839b5"
     },
     {
       "workload": "unary",
@@ -987,19 +1029,19 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 405.504,
-        "p90": 479.232,
-        "p99": 643.072,
-        "mean": 419.451
+        "p50": 208.896,
+        "p90": 246.784,
+        "p99": 317.44,
+        "mean": 215.892
       },
-      "throughput_mb_per_s": 0.002,
+      "throughput_mb_per_s": 0.004,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 695.486,
-      "rss_peak_mb": 1441.121,
+      "cpu_us_per_op": 622.885,
+      "rss_peak_mb": 116.742,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 215306
+      "ops_total": 414354
     },
     {
       "workload": "unary",
@@ -1010,22 +1052,505 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 411.648,
-        "p90": 489.472,
+        "p50": 249.856,
+        "p90": 301.056,
+        "p99": 720.896,
+        "mean": 264.731
+      },
+      "throughput_mb_per_s": 0.029,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 150.613,
+      "rss_peak_mb": 123.52,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 2717235
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 299.008,
+        "p90": 450.56,
+        "p99": 1425.408,
+        "mean": 347.893
+      },
+      "throughput_mb_per_s": 0.175,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 74.028,
+      "rss_peak_mb": 216.945,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 16400720
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1024,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 209.92,
+        "p90": 250.88,
+        "p99": 335.872,
+        "mean": 217.151
+      },
+      "throughput_mb_per_s": 4.486,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 621.407,
+      "rss_peak_mb": 154.262,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 411461
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1024,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 259.072,
+        "p90": 317.44,
+        "p99": 794.624,
+        "mean": 274.502
+      },
+      "throughput_mb_per_s": 28.411,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 161.568,
+      "rss_peak_mb": 132.59,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 2622804
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1024,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 309.248,
+        "p90": 477.184,
+        "p99": 1490.944,
+        "mean": 361.691
+      },
+      "throughput_mb_per_s": 172.378,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 78.761,
+      "rss_peak_mb": 268.234,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 15925732
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 16384,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 241.664,
+        "p90": 282.624,
+        "p99": 634.88,
+        "mean": 254.127
+      },
+      "throughput_mb_per_s": 61.358,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 747.391,
+      "rss_peak_mb": 137.488,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 352838
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 16384,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 360.448,
+        "p90": 503.808,
         "p99": 921.6,
-        "mean": 426.884
+        "mean": 382.946
       },
-      "throughput_mb_per_s": 0.018,
+      "throughput_mb_per_s": 325.848,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 139.587,
-      "rss_peak_mb": 919.883,
+      "cpu_us_per_op": 530.554,
+      "rss_peak_mb": 147.105,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 1681007
+      "ops_total": 1877533
     },
     {
       "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 16384,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 3096.576,
+        "p90": 3833.856,
+        "p99": 4718.592,
+        "mean": 3151.105
+      },
+      "throughput_mb_per_s": 317.256,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 578.202,
+      "rss_peak_mb": 229.801,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 1817327
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 65536,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 495.616,
+        "p90": 589.824,
+        "p99": 995.328,
+        "mean": 527.283
+      },
+      "throughput_mb_per_s": 118.399,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 1879.718,
+      "rss_peak_mb": 136.207,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 171034
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 65536,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 1441.792,
+        "p90": 1900.544,
+        "p99": 2424.832,
+        "mean": 1470.96
+      },
+      "throughput_mb_per_s": 339.724,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 1747.251,
+      "rss_peak_mb": 156.852,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 487780
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 65536,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 11141.12,
+        "p90": 12845.056,
+        "p99": 14548.992,
+        "mean": 11179.17
+      },
+      "throughput_mb_per_s": 357.751,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 1763.686,
+      "rss_peak_mb": 233.078,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 508510
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 262144,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 1138.688,
+        "p90": 1449.984,
+        "p99": 2965.504,
+        "mean": 1223.268
+      },
+      "throughput_mb_per_s": 204.266,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 5612.047,
+      "rss_peak_mb": 160.883,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 73467
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 262144,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 5275.648,
+        "p90": 6586.368,
+        "p99": 19529.728,
+        "mean": 5638.826
+      },
+      "throughput_mb_per_s": 354.622,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 6020.504,
+      "rss_peak_mb": 204.336,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 128396
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 262144,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 43778.048,
+        "p90": 48496.64,
+        "p99": 56885.248,
+        "mean": 44382.977
+      },
+      "throughput_mb_per_s": 360.365,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 6312.38,
+      "rss_peak_mb": 230.461,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 129885
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1048576,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 3637.248,
+        "p90": 4390.912,
+        "p99": 5308.416,
+        "mean": 3749.194
+      },
+      "throughput_mb_per_s": 266.676,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 20733.736,
+      "rss_peak_mb": 211.453,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 23760
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1048576,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 20316.16,
+        "p90": 24117.248,
+        "p99": 39059.456,
+        "mean": 20975.929
+      },
+      "throughput_mb_per_s": 381.312,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 22836.015,
+      "rss_peak_mb": 271.609,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 34325
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1048576,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 173015.04,
+        "p90": 190840.832,
+        "p99": 208666.624,
+        "mean": 176070.183
+      },
+      "throughput_mb_per_s": 363.009,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 24659.387,
+      "rss_peak_mb": 489.809,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 32668
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 4194304,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 18481.152,
+        "p90": 23199.744,
+        "p99": 25690.112,
+        "mean": 18988.108
+      },
+      "throughput_mb_per_s": 210.647,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 83707.486,
+      "rss_peak_mb": 524.879,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 4741
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 4194304,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 86507.52,
+        "p90": 96993.28,
+        "p99": 110100.48,
+        "mean": 87168.171
+      },
+      "throughput_mb_per_s": 366.813,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 97569.822,
+      "rss_peak_mb": 531.922,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 8285
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 4194304,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 729808.896,
+        "p90": 763363.328,
+        "p99": 838860.8,
+        "mean": 737531.135
+      },
+      "throughput_mb_per_s": 345.232,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 102337.786,
+      "rss_peak_mb": 1439.406,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 7950
+    },
+    {
+      "workload": "streaming",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 1,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 159.744,
+        "p90": 193.536,
+        "p99": 257.024,
+        "mean": 166.497
+      },
+      "throughput_mb_per_s": 0.006,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 538.835,
+      "rss_peak_mb": 720.5,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 537783
+    },
+    {
+      "workload": "streaming",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 8,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 185.344,
+        "p90": 223.232,
+        "p99": 286.72,
+        "mean": 190.211
+      },
+      "throughput_mb_per_s": 0.04,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 109.342,
+      "rss_peak_mb": 429.051,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 3772599
+    },
+    {
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1,
       "concurrency": 64,
@@ -1033,22 +1558,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 593.92,
-        "p90": 806.912,
-        "p99": 1646.592,
-        "mean": 640.993
+        "p50": 187.392,
+        "p90": 257.024,
+        "p99": 843.776,
+        "mean": 211.567
       },
-      "throughput_mb_per_s": 0.095,
+      "throughput_mb_per_s": 0.288,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 76.804,
-      "rss_peak_mb": 625.543,
+      "cpu_us_per_op": 45.45,
+      "rss_peak_mb": 279.215,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 8990600
+      "ops_total": 27247589
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1024,
       "concurrency": 1,
@@ -1056,22 +1581,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 403.456,
-        "p90": 471.04,
-        "p99": 610.304,
-        "mean": 413.976
+        "p50": 165.888,
+        "p90": 206.848,
+        "p99": 278.528,
+        "mean": 173.383
       },
-      "throughput_mb_per_s": 2.356,
+      "throughput_mb_per_s": 5.626,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 694.809,
-      "rss_peak_mb": 447.133,
+      "cpu_us_per_op": 559.792,
+      "rss_peak_mb": 146.789,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 217081
+      "ops_total": 514484
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1024,
       "concurrency": 8,
@@ -1079,22 +1604,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 421.888,
-        "p90": 497.664,
-        "p99": 1056.768,
-        "mean": 439.814
+        "p50": 199.68,
+        "p90": 247.808,
+        "p99": 540.672,
+        "mean": 208.511
       },
-      "throughput_mb_per_s": 17.745,
+      "throughput_mb_per_s": 37.437,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 146.571,
-      "rss_peak_mb": 236.762,
+      "cpu_us_per_op": 119.541,
+      "rss_peak_mb": 138.086,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 1629499
+      "ops_total": 3374809
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1024,
       "concurrency": 64,
@@ -1102,22 +1627,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 643.072,
-        "p90": 888.832,
-        "p99": 1810.432,
-        "mean": 701.147
+        "p50": 174.08,
+        "p90": 264.192,
+        "p99": 1044.48,
+        "mean": 209.049
       },
-      "throughput_mb_per_s": 88.908,
+      "throughput_mb_per_s": 298.538,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 85.088,
-      "rss_peak_mb": 277.121,
+      "cpu_us_per_op": 45.758,
+      "rss_peak_mb": 249.688,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 8319562
+      "ops_total": 27545783
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 16384,
       "concurrency": 1,
@@ -1125,22 +1650,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 440.32,
-        "p90": 522.24,
-        "p99": 892.928,
-        "mean": 458.874
+        "p50": 182.272,
+        "p90": 219.136,
+        "p99": 548.864,
+        "mean": 194.584
       },
-      "throughput_mb_per_s": 34.01,
+      "throughput_mb_per_s": 80.236,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 801.362,
-      "rss_peak_mb": 153.688,
+      "cpu_us_per_op": 716.966,
+      "rss_peak_mb": 140.801,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 195985
+      "ops_total": 460899
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 16384,
       "concurrency": 8,
@@ -1148,22 +1673,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 548.864,
-        "p90": 798.72,
-        "p99": 1277.952,
-        "mean": 577.483
+        "p50": 366.592,
+        "p90": 485.376,
+        "p99": 839.68,
+        "mean": 379.657
       },
-      "throughput_mb_per_s": 216.189,
+      "throughput_mb_per_s": 329.053,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 353.592,
-      "rss_peak_mb": 164.887,
+      "cpu_us_per_op": 502.715,
+      "rss_peak_mb": 150.391,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 1240848
+      "ops_total": 1896366
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 16384,
       "concurrency": 64,
@@ -1171,22 +1696,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 2637.824,
-        "p90": 3555.328,
-        "p99": 4587.52,
-        "mean": 2746.451
+        "p50": 2899.968,
+        "p90": 3375.104,
+        "p99": 4046.848,
+        "mean": 2939.783
       },
-      "throughput_mb_per_s": 363.993,
+      "throughput_mb_per_s": 340.115,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 294.957,
-      "rss_peak_mb": 244.801,
+      "cpu_us_per_op": 494.331,
+      "rss_peak_mb": 231.484,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 2087859
+      "ops_total": 1964077
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 65536,
       "concurrency": 1,
@@ -1194,22 +1719,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 823.296,
-        "p90": 970.752,
-        "p99": 1359.872,
-        "mean": 855.802
+        "p50": 288.768,
+        "p90": 368.64,
+        "p99": 720.896,
+        "mean": 315.398
       },
-      "throughput_mb_per_s": 72.98,
+      "throughput_mb_per_s": 198.04,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 1684.223,
-      "rss_peak_mb": 156.125,
+      "cpu_us_per_op": 1341.423,
+      "rss_peak_mb": 144.684,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 105468
+      "ops_total": 285351
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 65536,
       "concurrency": 8,
@@ -1217,22 +1742,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 2007.04,
-        "p90": 2883.584,
-        "p99": 3555.328,
-        "mean": 2031.325
+        "p50": 1302.528,
+        "p90": 1703.936,
+        "p99": 2113.536,
+        "mean": 1333.199
       },
-      "throughput_mb_per_s": 246.065,
+      "throughput_mb_per_s": 374.95,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 1088.972,
-      "rss_peak_mb": 173.332,
+      "cpu_us_per_op": 1545.736,
+      "rss_peak_mb": 177.785,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 354074
+      "ops_total": 536510
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 65536,
       "concurrency": 64,
@@ -1241,21 +1766,21 @@
       "repetitions": 3,
       "latency_us": {
         "p50": 10354.688,
-        "p90": 13238.272,
-        "p99": 16384,
-        "mean": 10630.629
+        "p90": 11927.552,
+        "p99": 13238.272,
+        "mean": 10436.043
       },
-      "throughput_mb_per_s": 376.207,
+      "throughput_mb_per_s": 383.235,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 969.48,
-      "rss_peak_mb": 260.254,
+      "cpu_us_per_op": 1527.451,
+      "rss_peak_mb": 241.418,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 541556
+      "ops_total": 548527
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 262144,
       "concurrency": 1,
@@ -1263,22 +1788,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 1966.08,
-        "p90": 2310.144,
-        "p99": 3883.008,
-        "mean": 2030.85
+        "p50": 880.64,
+        "p90": 1146.88,
+        "p99": 3194.88,
+        "mean": 1036.871
       },
-      "throughput_mb_per_s": 123.063,
+      "throughput_mb_per_s": 241.055,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 4718.818,
-      "rss_peak_mb": 179.172,
+      "cpu_us_per_op": 4878.266,
+      "rss_peak_mb": 176.816,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 44097
+      "ops_total": 86020
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 262144,
       "concurrency": 8,
@@ -1286,22 +1811,45 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 5111.808,
-        "p90": 6815.744,
-        "p99": 20316.16,
-        "mean": 5497.812
+        "p50": 5013.504,
+        "p90": 6324.224,
+        "p99": 20578.304,
+        "mean": 5564.542
       },
-      "throughput_mb_per_s": 363.693,
+      "throughput_mb_per_s": 359.372,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 3688.378,
-      "rss_peak_mb": 228.312,
+      "cpu_us_per_op": 5627.478,
+      "rss_peak_mb": 210.988,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 130654
+      "ops_total": 129442
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
+      "transport": "uds",
+      "payload_bytes": 262144,
+      "concurrency": 64,
+      "warmup_s": 5,
+      "duration_s": 30,
+      "repetitions": 3,
+      "latency_us": {
+        "p50": 41156.608,
+        "p90": 46923.776,
+        "p99": 58982.4,
+        "mean": 42232.754
+      },
+      "throughput_mb_per_s": 378.723,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 5806.379,
+      "rss_peak_mb": 271.008,
+      "ring_bytes": null,
+      "stream_window_bytes": null,
+      "max_frame_bytes": 16384,
+      "ops_total": 136745
+    },
+    {
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1048576,
       "concurrency": 1,
@@ -1309,22 +1857,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 5111.808,
-        "p90": 5767.168,
-        "p99": 6389.76,
-        "mean": 5158.447
+        "p50": 3227.648,
+        "p90": 3964.928,
+        "p99": 4685.824,
+        "mean": 3362.199
       },
-      "throughput_mb_per_s": 193.83,
+      "throughput_mb_per_s": 297.398,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 14805.742,
-      "rss_peak_mb": 186.527,
+      "cpu_us_per_op": 19211.64,
+      "rss_peak_mb": 230.766,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 17418
+      "ops_total": 26076
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1048576,
       "concurrency": 8,
@@ -1332,22 +1880,22 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 20840.448,
-        "p90": 24379.392,
-        "p99": 38797.312,
-        "mean": 21396.925
+        "p50": 20054.016,
+        "p90": 24248.32,
+        "p99": 39321.6,
+        "mean": 20818.454
       },
-      "throughput_mb_per_s": 373.818,
+      "throughput_mb_per_s": 384.223,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 13658.227,
-      "rss_peak_mb": 279.047,
+      "cpu_us_per_op": 21676.622,
+      "rss_peak_mb": 273.469,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 33734
+      "ops_total": 34761
     },
     {
-      "workload": "unary",
+      "workload": "streaming",
       "transport": "uds",
       "payload_bytes": 1048576,
       "concurrency": 64,
@@ -1356,501 +1904,18 @@
       "repetitions": 3,
       "latency_us": {
         "p50": 169869.312,
-        "p90": 178257.92,
-        "p99": 196083.712,
-        "mean": 170847.314
+        "p90": 187695.104,
+        "p99": 207618.048,
+        "mean": 172552.948
       },
-      "throughput_mb_per_s": 374.162,
+      "throughput_mb_per_s": 370.467,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 14597.751,
-      "rss_peak_mb": 511.309,
+      "cpu_us_per_op": 22655.549,
+      "rss_peak_mb": 620.055,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 33779
-    },
-    {
-      "workload": "unary",
-      "transport": "uds",
-      "payload_bytes": 4194304,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 20054.016,
-        "p90": 23330.816,
-        "p99": 25559.04,
-        "mean": 20126.005
-      },
-      "throughput_mb_per_s": 198.735,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 57463.672,
-      "rss_peak_mb": 454.879,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 4496
-    },
-    {
-      "workload": "unary",
-      "transport": "uds",
-      "payload_bytes": 4194304,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 85458.944,
-        "p90": 93323.264,
-        "p99": 103809.024,
-        "mean": 86040.892
-      },
-      "throughput_mb_per_s": 371.744,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 56610.534,
-      "rss_peak_mb": 515.898,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 8393
-    },
-    {
-      "workload": "unary",
-      "transport": "uds",
-      "payload_bytes": 4194304,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 696254.464,
-        "p90": 796917.76,
-        "p99": 918552.576,
-        "mean": 713207.719
-      },
-      "throughput_mb_per_s": 357.176,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 61895.496,
-      "rss_peak_mb": 1476.238,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 8049
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 292.864,
-        "p90": 354.304,
-        "p99": 471.04,
-        "mean": 304.726
-      },
-      "throughput_mb_per_s": 0.003,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 550.923,
-      "rss_peak_mb": 746.934,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 293321
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 303.104,
-        "p90": 362.496,
-        "p99": 524.288,
-        "mean": 313.781
-      },
-      "throughput_mb_per_s": 0.024,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 89.55,
-      "rss_peak_mb": 410.648,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 2295611
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 419.84,
-        "p90": 536.576,
-        "p99": 1081.344,
-        "mean": 438.774
-      },
-      "throughput_mb_per_s": 0.139,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 36.966,
-      "rss_peak_mb": 216.336,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 13122575
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1024,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 290.816,
-        "p90": 350.208,
-        "p99": 471.04,
-        "mean": 302.582
-      },
-      "throughput_mb_per_s": 3.225,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 571.631,
-      "rss_peak_mb": 150.949,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 296349
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1024,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 333.824,
-        "p90": 393.216,
-        "p99": 663.552,
-        "mean": 346.502
-      },
-      "throughput_mb_per_s": 22.536,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 101.992,
-      "rss_peak_mb": 149.848,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 2073970
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1024,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 460.8,
-        "p90": 598.016,
-        "p99": 1204.224,
-        "mean": 485.601
-      },
-      "throughput_mb_per_s": 128.558,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 42.526,
-      "rss_peak_mb": 203.387,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 11811218
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 16384,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 346.112,
-        "p90": 419.84,
-        "p99": 737.28,
-        "mean": 363.962
-      },
-      "throughput_mb_per_s": 42.902,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 757.795,
-      "rss_peak_mb": 154.461,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 246876
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 16384,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 532.48,
-        "p90": 749.568,
-        "p99": 1187.84,
-        "mean": 553.161
-      },
-      "throughput_mb_per_s": 225.875,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 297.598,
-      "rss_peak_mb": 166.133,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 1302597
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 16384,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 2539.52,
-        "p90": 3162.112,
-        "p99": 3866.624,
-        "mean": 2609.229
-      },
-      "throughput_mb_per_s": 383.19,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 243.391,
-      "rss_peak_mb": 238.168,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 2194802
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 65536,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 425.984,
-        "p90": 540.672,
-        "p99": 876.544,
-        "mean": 453.902
-      },
-      "throughput_mb_per_s": 137.616,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 1101.148,
-      "rss_peak_mb": 157.621,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 197269
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 65536,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 757.76,
-        "p90": 1335.296,
-        "p99": 1933.312,
-        "mean": 873.881
-      },
-      "throughput_mb_per_s": 571.958,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 726.659,
-      "rss_peak_mb": 189.684,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 792531
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 65536,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 5406.72,
-        "p90": 6258.688,
-        "p99": 7340.032,
-        "mean": 5542.947
-      },
-      "throughput_mb_per_s": 721.527,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 657.281,
-      "rss_peak_mb": 267.328,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 1043327
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 262144,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 622.592,
-        "p90": 839.68,
-        "p99": 6586.368,
-        "mean": 827.153
-      },
-      "throughput_mb_per_s": 302.139,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 2434.875,
-      "rss_peak_mb": 191.754,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 108768
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 262144,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 2490.368,
-        "p90": 3424.256,
-        "p99": 19136.512,
-        "mean": 3213.068
-      },
-      "throughput_mb_per_s": 622.364,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 2549.529,
-      "rss_peak_mb": 236.449,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 221732
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 262144,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 20971.52,
-        "p90": 25034.752,
-        "p99": 42991.616,
-        "mean": 22184.677
-      },
-      "throughput_mb_per_s": 720.939,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 2639.547,
-      "rss_peak_mb": 309.93,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 260318
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1048576,
-      "concurrency": 1,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 2048,
-        "p90": 2605.056,
-        "p99": 3112.96,
-        "mean": 2161.573
-      },
-      "throughput_mb_per_s": 462.554,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 8454.862,
-      "rss_peak_mb": 234.508,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 41287
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1048576,
-      "concurrency": 8,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 10158.08,
-        "p90": 14483.456,
-        "p99": 33554.432,
-        "mean": 11319.474
-      },
-      "throughput_mb_per_s": 706.655,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 11029.936,
-      "rss_peak_mb": 363.461,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 63934
-    },
-    {
-      "workload": "streaming",
-      "transport": "uds",
-      "payload_bytes": 1048576,
-      "concurrency": 64,
-      "warmup_s": 5,
-      "duration_s": 30,
-      "repetitions": 3,
-      "latency_us": {
-        "p50": 93847.552,
-        "p90": 103809.024,
-        "p99": 120586.24,
-        "mean": 95677.399
-      },
-      "throughput_mb_per_s": 668.407,
-      "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 11673.064,
-      "rss_peak_mb": 639.637,
-      "ring_bytes": null,
-      "stream_window_bytes": null,
-      "max_frame_bytes": 16384,
-      "ops_total": 59775
+      "ops_total": 33480
     },
     {
       "workload": "streaming",
@@ -1861,19 +1926,19 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 8847.36,
-        "p90": 12845.056,
-        "p99": 15269.888,
-        "mean": 9643.792
+        "p50": 15794.176,
+        "p90": 19398.656,
+        "p99": 22282.24,
+        "mean": 16229.197
       },
-      "throughput_mb_per_s": 414.745,
+      "throughput_mb_per_s": 246.462,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 35358.406,
-      "rss_peak_mb": 450.098,
+      "cpu_us_per_op": 77043.334,
+      "rss_peak_mb": 449.398,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 9253
+      "ops_total": 5578
     },
     {
       "workload": "streaming",
@@ -1884,19 +1949,19 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 45350.912,
-        "p90": 54788.096,
-        "p99": 70254.592,
-        "mean": 45965.305
+        "p50": 86507.52,
+        "p90": 98041.856,
+        "p99": 112721.92,
+        "mean": 87731.345
       },
-      "throughput_mb_per_s": 695.809,
+      "throughput_mb_per_s": 364.531,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 43723.689,
-      "rss_peak_mb": 594.945,
+      "cpu_us_per_op": 90264.467,
+      "rss_peak_mb": 536.469,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 15294
+      "ops_total": 8194
     },
     {
       "workload": "streaming",
@@ -1907,23 +1972,20 @@
       "duration_s": 30,
       "repetitions": 3,
       "latency_us": {
-        "p50": 400556.032,
-        "p90": 432013.312,
-        "p99": 522190.848,
-        "mean": 404119.966
+        "p50": 771751.936,
+        "p90": 847249.408,
+        "p99": 943718.4,
+        "mean": 783679.925
       },
-      "throughput_mb_per_s": 631.392,
+      "throughput_mb_per_s": 324.679,
       "throughput_counts_both_directions": false,
-      "cpu_us_per_op": 49748.901,
-      "rss_peak_mb": 2133.93,
+      "cpu_us_per_op": 94041.346,
+      "rss_peak_mb": 2072.219,
       "ring_bytes": null,
       "stream_window_bytes": null,
       "max_frame_bytes": 16384,
-      "ops_total": 14360
+      "ops_total": 7444
     }
   ],
-  "complete": true,
-  "skipped": [
-    "uds/unary/262144B/c64 rep1: timed out after 225s"
-  ]
+  "complete": true
 }
