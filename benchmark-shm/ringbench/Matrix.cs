@@ -662,6 +662,10 @@ static class MatrixRunner
             ["threads"] = Environment.ProcessorCount,
             ["arm"] = ShmBenchConfig.FairMode ? "fair" : "tuned",
             ["process_model"] = "separate",
+            // When the run started. Small-message SHM latency drifted by up to
+            // 2x between measurement days on the same machine while UDS barely
+            // moved, so cells measured on different days must not be mixed.
+            ["started_utc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
         };
     }
 

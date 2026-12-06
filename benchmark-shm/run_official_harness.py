@@ -347,6 +347,7 @@ def main():
         "cpu": cpu_name(), "cores": os.cpu_count(), "threads": os.cpu_count(),
         "arm": "tuned",   # upstream apps run transport defaults; no fair arm
         "process_model": "separate",
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "concurrency_model": "1 connection x N streams (GrpcClient -c 1 --streams N)",
         "max_message_bytes": MAX_MESSAGE_BYTES,
         "runs": [], "complete": False,
