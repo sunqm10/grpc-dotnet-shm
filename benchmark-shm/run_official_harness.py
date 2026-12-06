@@ -375,10 +375,12 @@ def main():
     payloads = [int(x) for x in opt.payloads.split(",")]
     concs = [int(x) for x in opt.concurrency.split(",")]
 
-    for transport in transports:
-        for workload in workloads:
-            for payload in payloads:
-                for conc in concs:
+    # Cell-major, transport-minor, so each cell's SHM and UDS runs are
+    # adjacent in time; see the matching note in ringbench's Matrix.cs.
+    for workload in workloads:
+        for payload in payloads:
+            for conc in concs:
+                for transport in transports:
                     key = f"{transport}/{workload}/{payload}B/c{conc}"
                     if key in done:
                         continue

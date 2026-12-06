@@ -234,13 +234,16 @@ static class MatrixRunner
         Console.WriteLine($"warmup={opt.WarmupSeconds}s duration={opt.DurationSeconds}s reps={opt.Repetitions}");
         Console.WriteLine();
 
+        // Cell-major, transport-minor: each cell's SHM and UDS measurements
+        // run back to back. Small-message SHM latency was seen to drift by up
+        // to 2x across days on one machine while UDS barely moved; measuring
+        // every SHM cell before every UDS cell would put the two halves of a
+        // ratio more than an hour apart. Adjacent, any drift hits both sides.
+        foreach (var workload in opt.Workloads)
+        foreach (var payload in opt.Payloads)
+        foreach (var conc in opt.Concurrency)
         foreach (var transport in opt.Transports)
         {
-            Console.WriteLine($"--- transport={transport} ---");
-
-            foreach (var workload in opt.Workloads)
-            foreach (var payload in opt.Payloads)
-            foreach (var conc in opt.Concurrency)
             {
                 string cellId = $"{transport}/{workload}/{payload}B/c{conc}";
                 if (done.Contains(cellId))
