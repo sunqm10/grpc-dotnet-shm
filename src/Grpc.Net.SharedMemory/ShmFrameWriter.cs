@@ -1326,6 +1326,11 @@ internal sealed class ShmFrameWriter : IDisposable
             maxFramePayload = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
         if (ShmConstants.FairMaxFramePayload < maxFramePayload)
             maxFramePayload = ShmConstants.FairMaxFramePayload;
+        // A chunk larger than the send window can never be reserved, so the
+        // message would stay parked forever. Chunk to the window instead
+        // (RFC 9113 section 6.9.1).
+        if (ShmConstants.InitialWindowSize > 0 && maxFramePayload > ShmConstants.InitialWindowSize)
+            maxFramePayload = ShmConstants.InitialWindowSize;
 
         var offset = startOffset;
         while (offset < totalLen)
@@ -1942,6 +1947,12 @@ internal sealed class ShmFrameWriter : IDisposable
     /// </summary>
     internal void WriteInlineTrailersFrame(uint streamId, TrailersV1 trailers, CancellationToken ct)
     {
+        // Parks behind the stream's deferred frames when it has any; see
+        // TryParkBehindDeferredLocked. DecodedHeader makes the deferred drain
+        // write it through the same object path as below.
+        var entry = new FrameEntry { Type = FrameType.Trailers, StreamId = streamId, DecodedHeader = trailers };
+        if (TryParkBehindDeferredLocked(in entry))
+            return;
         FrameProtocol.WriteTrailersFrame(_ring, streamId, trailers, ct);
     }
 
@@ -2485,6 +2496,62 @@ internal sealed class ShmFrameWriter : IDisposable
     internal void DrainQueuedBeforeInlineWrite(uint streamId) =>
         DrainAllQueued(currentStreamId: streamId);
 
+    /// <summary>
+    /// If <paramref name="entry"/>'s stream already has frames parked in
+    /// <see cref="_deferred"/>, appends it behind them and returns true;
+    /// the caller must then NOT write it to the ring.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A Message larger than the per-stream window is written partly and its
+    /// remaining chunks parked in <see cref="_deferred"/> until WINDOW_UPDATE
+    /// credit arrives. Until those chunks are written, NOTHING else for that
+    /// stream may reach the ring: a HalfClose or Trailers written first ends
+    /// the stream mid-LPM, the peer discards the late chunks, and the call
+    /// fails with "No request message received" (server) or "Failed to
+    /// deserialize response message." (client) - or hangs waiting for a
+    /// response that was never fully delivered.
+    /// </para>
+    /// <para>
+    /// FlushBatch already enforces this for the frames it dequeues. Two other
+    /// routes to the ring did not: inline terminator writes
+    /// (<see cref="WriteInlineHalfClose"/>, <see cref="WriteInlineTrailersFrame"/>)
+    /// and <see cref="DrainAllQueued"/>, which an inline writer runs before its
+    /// own write and which emitted other streams' queued terminators straight
+    /// to the ring. All three now route through here.
+    /// </para>
+    /// <para>
+    /// Caller must hold the writer lease (inline writer, or the WriterLoop).
+    /// <see cref="_deferred"/> is only ever mutated under that lease, so no
+    /// further synchronisation is needed. The parked entry's pooled buffer and
+    /// completion signal transfer to <see cref="_deferred"/> exactly as for
+    /// FlushBatch's own parking; TryDrainDeferredLocked writes and releases it.
+    /// </para>
+    /// </remarks>
+    private bool TryParkBehindDeferredLocked(in FrameEntry entry)
+    {
+        if (_deferredCount == 0 || entry.StreamId == 0)
+            return false;
+        if (!_deferred.TryGetValue(entry.StreamId, out var dq) || dq.Count == 0)
+            return false;
+        dq.AddLast(entry);
+        _deferredCount++;
+        return true;
+    }
+
+    /// <summary>
+    /// Inline HALFCLOSE. Parks behind the stream's deferred frames when it has
+    /// any (see <see cref="TryParkBehindDeferredLocked"/>). Caller must hold
+    /// the writer lease.
+    /// </summary>
+    internal void WriteInlineHalfClose(uint streamId, CancellationToken ct)
+    {
+        var entry = new FrameEntry { Type = FrameType.HalfClose, StreamId = streamId };
+        if (TryParkBehindDeferredLocked(in entry))
+            return;
+        FrameProtocol.WriteHalfClose(_ring, streamId, ct);
+    }
+
     private void DrainAllQueued(uint currentStreamId = 0)
     {
         // Drain control frames first (WindowUpdate, Ping, Pong) — these
@@ -2560,6 +2627,14 @@ internal sealed class ShmFrameWriter : IDisposable
                 continue;
             }
 
+            // Any frame of a stream that already has frames parked in
+            // _deferred must queue behind them - Message or terminator alike.
+            // Writing it here would put it on the wire ahead of that stream's
+            // parked chunks. Ownership of the buffer and completion signal
+            // moves to _deferred, so skip the release below.
+            if (TryParkBehindDeferredLocked(in entry))
+                continue;
+
             if (entry.Type == FrameType.Message)
             {
                 // Defer cross-stream Messages on the reader Thread; drain
@@ -2575,11 +2650,61 @@ internal sealed class ShmFrameWriter : IDisposable
                 var extraFlags = (byte)(entry.Flags & ~MessageFlags.More);
                 ShmGrpcStream? fairStream = null;
                 StreamMap?.TryGetValue(entry.StreamId, out fairStream);
-                // preChunkDrain not threaded through DrainAllQueued: this path
-                // is only taken from WriteInline's pre-pause drain where
-                // _controlQueue is empty by construction (caller paused
-                // WriterLoop after observing both queues drained).
-                FrameProtocol.WriteMessage(_ring, entry.StreamId, entry.Payload.Span, isLast, _ct, extraFlags, fairStream);
+
+                // ANOTHER stream's Message: write what its send window allows
+                // now and park the rest in _deferred, exactly as FlushBatch
+                // does - never block on that stream's quota from here.
+                //
+                // Blocking here (FrameProtocol.WriteMessage reserving quota
+                // per chunk) lost data. A server-side unary response is
+                // fire-and-forget: the handler enqueues Message then Trailers
+                // and returns, and the stream is disposed. If the Message is
+                // larger than the remaining window, the blocking write stalls
+                // waiting for WINDOW_UPDATE, the stream is disposed meanwhile,
+                // ReserveSendQuotaOrBlock's ThrowIfDisposed throws, and the
+                // remaining chunks are gone - on the ExecuteInline path the
+                // exception is swallowed by WriterLoop, so nothing even
+                // reports it. The Trailers then go out normally, and the
+                // client sees a stream end mid-message: "Failed to deserialize
+                // response message.", or a hang. Observed on the wire as 3 of
+                // 5 DATA chunks followed by TRAILERS, under the fair profile
+                // (65535 window) with 64 KiB+ unary responses at concurrency 8.
+                //
+                // Parked, the remainder is finished by TryDrainDeferredLocked
+                // when credit arrives, or - if the stream is gone by then - by
+                // its stream-gone branch, which writes the rest without quota.
+                // Later frames of the same stream reaching this loop park
+                // behind it via TryParkBehindDeferredLocked above.
+                //
+                // The caller's OWN stream keeps the blocking write: its
+                // queued Message must precede the caller's inline write, and
+                // the caller holds that stream so it cannot be disposed
+                // underneath us.
+                if (fairStream != null && entry.StreamId != currentStreamId)
+                {
+                    var written = TryWriteChunkedMessageNonBlocking(in entry, fairStream, 0);
+                    if (written < entry.Length)
+                    {
+                        var parked = entry;
+                        parked.BytesWritten = written;
+                        if (!_deferred.TryGetValue(entry.StreamId, out var dq))
+                        {
+                            dq = new LinkedList<FrameEntry>();
+                            _deferred[entry.StreamId] = dq;
+                        }
+                        dq.AddLast(parked);
+                        _deferredCount++;
+                        continue; // buffer + completion signal now owned by _deferred
+                    }
+                }
+                else
+                {
+                    // preChunkDrain not threaded through DrainAllQueued: this path
+                    // is only taken from WriteInline's pre-pause drain where
+                    // _controlQueue is empty by construction (caller paused
+                    // WriterLoop after observing both queues drained).
+                    FrameProtocol.WriteMessage(_ring, entry.StreamId, entry.Payload.Span, isLast, _ct, extraFlags, fairStream);
+                }
             }
             else
             {

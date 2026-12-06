@@ -1452,7 +1452,11 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
                     // terminator ahead of its own Message, and the server
                     // reports "No request message received".
                     writer.DrainQueuedBeforeInlineWrite(StreamId);
-                    FrameProtocol.WriteHalfClose(_connection.TxRing, StreamId, default);
+                    // Parks behind this stream's deferred chunks if a Message
+                    // larger than the send window is still waiting on
+                    // WINDOW_UPDATE credit; draining the queue alone cannot
+                    // catch that, because the Message has already left it.
+                    writer.WriteInlineHalfClose(StreamId, default);
                     // Wake-coalescing close: if SendRequestHeadersAsync
                     // opened an inline batch (unary path), close it now
                     // so the single coalesced SignalData fires.
