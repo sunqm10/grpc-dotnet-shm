@@ -12,9 +12,16 @@ suites**:
 Both run the same contract matrix and emit the same `grfc-g3-bench-v1` schema,
 so they compare cell for cell.
 
-**If you quote one set of numbers, quote the official harness.** It runs both
-transports at their library and framework defaults through the standard
-harness. ringbench enables SHM-specific optimisations by default; see
+**Quote the official harness.** It has two configurations, and SHM's story
+depends on which:
+
+- **Defaults** (any concurrency): both transports at library and framework
+  defaults.
+- **Single-stream mode** (concurrency 1): SHM's opt-in
+  `ShmClientTransportOptions.SingleStreamMode`, which the library documents as
+  safe only when a connection carries one stream at a time.
+
+ringbench enables single-stream mode by default, at every concurrency; see
 [Why the suites differ](#why-the-suites-differ).
 
 ## Files
@@ -31,6 +38,12 @@ three files in one contiguous session.
 | `grfc-g3/windows/fair/results.json` | 84 / 84 | 2026-12-06 15:10 |
 | `grfc-g3/linux/tuned/results.json` | 84 / 84 | 2026-12-06 20:12 |
 | `grfc-g3/linux/fair/results.json` | 84 / 84 | 2026-12-06 22:43 |
+| `official-single-stream/windows/results.json` | 28 / 28 (c1) | 2026-12-07, commit `7c1f124f` |
+| `official-single-stream/linux/results.json` | 28 / 28 (c1) | 2026-12-07, commit `7c1f124f` |
+
+The single-stream files were measured at `7c1f124f`, which differs from
+`bc4c6a00` only by the opt-in `--shmSingleStream` flag in the official apps and
+the driver; `src/` is identical.
 
 Linux is WSL2 on the same host (`os: linux-wsl2`, 8 cores vs 16 on Windows).
 
@@ -49,7 +62,7 @@ repetitions, per-metric median. Client and server always in separate OS
 processes; every cell gets a fresh server process. **Each cell's SHM and UDS
 measurements run back to back**, so a ratio's two halves are minutes apart.
 
-## Headline — official harness, both transports at defaults
+## Official harness, both transports at defaults, all concurrencies
 
 SHM speedup over UDS, p50 latency.
 
@@ -79,14 +92,55 @@ Peak throughput: SHM 3113 MB/s, UDS 563 MB/s.
 
 Peak throughput: SHM 1826 MB/s, UDS 490 MB/s.
 
-What this says:
+## Official harness, SHM single-stream mode, concurrency 1
 
-- **The benefit is a large-message benefit.** From 64 KiB up SHM is
-  consistently 2–6x faster; that is the avoided kernel copy.
-- **For small messages (1 B, 1 KiB) at defaults there is little or no
-  benefit.** About 1.5x on Windows at concurrency 1, falling to parity under
-  concurrency. On Linux it is at or below parity everywhere (0.6–1.1x). The
-  gRFC should not claim a small-message win at defaults.
+Same harness, same UDS, with `--shmSingleStream` on both peers. Concurrency 1
+only, the configuration the library documents as safe.
+
+**Windows**
+
+| workload | SHM mode | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
+|---|---|---|---|---|---|---|---|---|
+| unary | defaults | 1.5x | 1.5x | 1.6x | 2.6x | 2.7x | 3.1x | 1.3x |
+| unary | **single-stream** | **3.5x** | **2.3x** | **3.0x** | **3.2x** | **3.3x** | **4.2x** | **5.3x** |
+| streaming | defaults | 1.5x | 1.5x | 1.5x | 1.7x | 2.0x | 3.0x | 1.5x |
+| streaming | **single-stream** | **5.5x** | **5.5x** | **4.3x** | **3.5x** | **2.9x** | **4.1x** | **7.8x** |
+
+SHM p50, single-stream: unary 1 B 64 us (UDS 225 us), streaming 1 B 30 us
+(UDS 166 us).
+
+**Linux (WSL2)**
+
+| workload | SHM mode | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
+|---|---|---|---|---|---|---|---|---|
+| unary | defaults | 1.1x | 1.1x | 1.1x | 2.0x | 2.7x | 3.3x | 2.9x |
+| unary | **single-stream** | **7.8x** | **7.8x** | **1.5x** | **2.7x** | **3.4x** | **3.9x** | **3.3x** |
+| streaming | defaults | 0.9x | 0.9x | 1.0x | 1.3x | 2.2x | 3.2x | 3.2x |
+| streaming | **single-stream** | **84.8x** | **67.2x** | **11.6x** | **2.4x** | **2.5x** | **3.6x** | **3.7x** |
+
+SHM p50, single-stream: unary 1 B 60 us (UDS 466 us), streaming 1 B **4 us**
+(UDS 339 us). The p90 is 31 us: Linux small-message SHM latency is bimodal, so
+check p90 alongside p50.
+
+## What this says
+
+- **Large messages: SHM is faster in every configuration.** From 64 KiB up,
+  2–6x at defaults at any concurrency; that is the avoided kernel copy.
+- **Small messages: SHM is much faster when a connection carries one call at
+  a time.** With single-stream mode at concurrency 1 the standard harness
+  measures 3.5–5.5x on Windows and 7.8–85x on Linux. Small messages are not
+  affected by window or frame size; the whole difference is single-stream mode,
+  which removes a per-message copy and thread hop.
+- **Small messages under concurrency: about parity.** At defaults with
+  concurrent calls sharing a connection, 1 B and 1 KiB are 0.9–1.2x on Windows
+  and 0.6–0.9x on Linux. Single-stream mode is not applicable there: the
+  library documents it as safe for one stream per connection, and even where
+  ringbench runs it anyway the gain at concurrency 8 is small (unary 1 B
+  214 us vs 231 us).
+
+So the accurate small-message claim is conditional: a large win for one call
+in flight per connection with single-stream mode, parity for concurrent calls
+sharing a connection.
 
 ## ringbench tuned arm — SHM with its opt-in optimisations
 
@@ -120,9 +174,14 @@ Peak throughput: SHM 4425 MB/s, UDS 386 MB/s.
 
 Peak throughput: SHM 3487 MB/s, UDS 496 MB/s.
 
-Read these as *what SHM reaches with its tuning enabled*, against UDS at
-defaults. They are legitimate but must be labelled as such: this is not the
-contract's "each side at its defaults", which the official harness is.
+Read these as *SHM with single-stream mode*, against UDS at defaults. At
+concurrency 1 they agree with the official harness in single-stream mode. At
+concurrency 8 and 64 they are **outside what the library documents as safe**:
+single-stream mode is meant for one stream per connection. The fair-profile
+defect fixed in `a387c7da` occurred only in exactly that combination
+(single-stream mode with concurrent streams), so treat ringbench's c8/c64
+single-stream cells as a stress test of that configuration, not as a
+recommended setup.
 
 \* **Linux small-message SHM latency is bimodal.** Calls land either near
 70 us or near 300 us. For unary 1 KiB c1 the p50 is 73 us but the p90 is
@@ -131,9 +190,13 @@ contract's "each side at its defaults", which the official harness is.
 6.6x is that flip, not a real difference between 1 B and 1 KiB. Compare p90
 and mean, which are in each run, before reading anything into one such cell.
 
-**The 69–81x Linux streaming figures are single-stream mode.** At library
-defaults (official harness) the same cells are 0.9x. They must not be presented
-as a general property of SHM.
+**The 69–81x Linux streaming figures are single-stream mode, and they are
+real.** The official harness reproduces them independently at concurrency 1
+(84.8x; SHM 4 us vs UDS 339 us). They are a property of single-stream mode at
+concurrency 1, not of SHM at defaults, where the same cells are 0.9x. An
+earlier version of this report said they should not be presented as a property
+of SHM at all; that was wrong, and came from not having measured the standard
+harness in single-stream mode.
 
 ## ringbench fair arm — spec-default flow control on both sides
 
@@ -176,10 +239,13 @@ Two causes, one on each side, both measured:
    override its Kestrel servers used a 128 MiB HTTP/2 window, not a Kestrel
    default, which doubled small-message UDS latency on Windows (406 us vs
    209 us after the fix vs 205 us in the official harness).
-2. **ringbench enables single-stream mode and pooled deserialisation.**
-   Switching them off in ringbench put its SHM latency next to the official
-   harness's (unary 1 B c1: 81 → 131 us, official 135 us). Not a defect, but
-   it means ringbench's tuned arm is not defaults-vs-defaults.
+2. **ringbench enables single-stream mode.** Toggling it alone in ringbench
+   (Windows, SHM p50, c1) moves unary 1 B from 65 to 136 us and streaming 1 B
+   from 31 to 108 us; the official harness at defaults measures 134 and 108.
+   Pooled deserialisation, which ringbench also enables, makes no measurable
+   difference. With single-stream mode on, the official harness measures 75
+   and 30 us. So the two suites agree once configured alike; ringbench's tuned
+   arm is simply not defaults-vs-defaults.
 
 ## Data quality
 
@@ -263,6 +329,9 @@ should state:
   and maps the five `benchmark_service.proto` methods by hand. **The SHM server
   does not go through ASP.NET Core while the UDS server does**, so the official
   comparison includes that server-stack difference as well as the transport.
+- `--shmSingleStream` on both apps, opt-in: sets
+  `ShmClientTransportOptions.SingleStreamMode` on the client and
+  `singleStreamMode` on `ShmGrpcServer`. Both peers must enable it.
 - `--maxMessageSize` on both apps, opt-in. gRPC's default limit is exactly
   4 MiB, and a 4 MiB payload plus envelope is 15 bytes over, so every 4 MiB call
   failed instantly. The driver passes 512 MiB, as ringbench does.
