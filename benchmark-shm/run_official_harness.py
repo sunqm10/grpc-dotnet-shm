@@ -176,10 +176,12 @@ def cleanup_shm(segment):
             pass
 
 
-def start_server(dotnet, transport, endpoint, ready_timeout=60):
+def start_server(dotnet, transport, endpoint, ready_timeout=60, shm_single_stream=False):
     limit = ["--maxMessageSize", str(MAX_MESSAGE_BYTES)]
     if transport == "shm":
         args = [dotnet, str(SERVER_DLL), "--shmSegmentName", endpoint] + limit
+        if shm_single_stream:
+            args.append("--shmSingleStream")
         markers = (READY_SHM,)
     elif transport == "uds":
         p = uds_path(endpoint)
@@ -233,7 +235,7 @@ def stop_server(proc):
             proc.wait(timeout=10)
 
 
-def run_client(dotnet, transport, endpoint, scenario, payload, conc, warmup, duration):
+def run_client(dotnet, transport, endpoint, scenario, payload, conc, warmup, duration, shm_single_stream=False):
     args = [dotnet, str(CLIENT_DLL),
             "--url", "http://localhost:5000", "--protocol", "h2c",
             "--scenario", scenario, "-c", "1", "--streams", str(conc),
@@ -241,6 +243,8 @@ def run_client(dotnet, transport, endpoint, scenario, payload, conc, warmup, dur
             "--requestSize", str(payload), "--responseSize", str(payload),
             "--maxMessageSize", str(MAX_MESSAGE_BYTES)]
     args += ["--shmSegmentName", endpoint] if transport == "shm" else ["--udsFileName", endpoint]
+    if transport == "shm" and shm_single_stream:
+        args.append("--shmSingleStream")
 
     budget = (warmup + duration) * 3 + 120
     r = subprocess.run(args, capture_output=True, text=True, timeout=budget,
@@ -330,6 +334,8 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--commit", help="override the recorded commit SHA")
     ap.add_argument("--no-resume", action="store_true")
+    ap.add_argument("--shm-single-stream", action="store_true",
+                    help="enable SHM single-stream mode on both peers (library documents it as safe only at concurrency 1)")
     opt = ap.parse_args()
 
     for dll in (SERVER_DLL, CLIENT_DLL):
@@ -350,6 +356,7 @@ def main():
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "concurrency_model": "1 connection x N streams (GrpcClient -c 1 --streams N)",
         "max_message_bytes": MAX_MESSAGE_BYTES,
+        "shm_single_stream": opt.shm_single_stream,
         "runs": [], "complete": False,
     }
 
@@ -388,12 +395,14 @@ def main():
                     samples = []
                     server = None
                     try:
-                        server = start_server(opt.dotnet, transport, endpoint)
+                        server = start_server(opt.dotnet, transport, endpoint,
+                                              shm_single_stream=opt.shm_single_stream)
                         for rep in range(opt.reps):
                             try:
                                 s = run_client(opt.dotnet, transport, endpoint,
                                                SCENARIOS[workload], payload, conc,
-                                               opt.warmup, opt.duration)
+                                               opt.warmup, opt.duration,
+                                               shm_single_stream=opt.shm_single_stream)
                                 samples.append(s)
                                 log(f"  {key} rep{rep + 1}: p50={s['p50']:.1f}us "
                                     f"p99={s['p99']:.1f}us rps={s['rps']:.0f}")

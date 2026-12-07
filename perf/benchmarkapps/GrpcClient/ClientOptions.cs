@@ -26,6 +26,7 @@ public class ClientOptions
     public string? UdsFileName { get; set; }
     public string? NamedPipeName { get; set; }
     public string? ShmSegmentName { get; set; }
+    public bool ShmSingleStream { get; set; }
     public int Connections { get; set; }
     public int Warmup { get; set; }
     public int Duration { get; set; }

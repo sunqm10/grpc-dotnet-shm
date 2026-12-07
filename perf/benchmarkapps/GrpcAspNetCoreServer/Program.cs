@@ -40,7 +40,8 @@ public class Program
         if (!string.IsNullOrEmpty(shmSegmentName))
         {
             int? maxMessageSize = int.TryParse(GetArg(args, "--maxMessageSize"), out var max) ? max : null;
-            RunSharedMemoryServerAsync(shmSegmentName!, maxMessageSize).GetAwaiter().GetResult();
+            var singleStream = args.Contains("--shmSingleStream", StringComparer.OrdinalIgnoreCase);
+            RunSharedMemoryServerAsync(shmSegmentName!, maxMessageSize, singleStream).GetAwaiter().GetResult();
             return;
         }
 
@@ -60,7 +61,7 @@ public class Program
         return null;
     }
 
-    private static async Task RunSharedMemoryServerAsync(string segmentName, int? maxMessageSize)
+    private static async Task RunSharedMemoryServerAsync(string segmentName, int? maxMessageSize, bool singleStream)
     {
         // Both the data segment and its control segment must be removed, before
         // and after: leaving "<name>_ctl" behind leaks it.
@@ -70,10 +71,12 @@ public class Program
         var service = new BenchmarkServiceImpl();
         // Same opt-in limit as the Kestrel path (Startup.ConfigureServices), so
         // the two transports reject or accept exactly the same messages.
-        await using var server = maxMessageSize is int max
-            ? new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName,
-                maxReceiveMessageSize: max, maxSendMessageSize: max)
-            : new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName);
+        // singleStream is opt-in (--shmSingleStream); both peers must enable it
+        // for the connection to negotiate it. Off is the library default.
+        await using var server = new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName,
+            singleStreamMode: singleStream,
+            maxReceiveMessageSize: maxMessageSize ?? 4 * 1024 * 1024,
+            maxSendMessageSize: maxMessageSize ?? int.MaxValue);
 
         const string prefix = "/grpc.testing.BenchmarkService/";
         server

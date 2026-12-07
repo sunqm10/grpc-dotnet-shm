@@ -80,6 +80,7 @@ class Program
         var udsFileNameOption = new Option<string>("--udsFileName") { Description = "The Unix Domain Socket file name" };
         var namedPipeNameOption = new Option<string>("--namedPipeName") { Description = "The Named Pipe name" };
         var shmSegmentNameOption = new Option<string>("--shmSegmentName") { Description = "The shared memory segment base name" };
+        var shmSingleStreamOption = new Option<bool>("--shmSingleStream") { DefaultValueFactory = (r) => false, Description = "Enable the shared memory transport's single-stream mode (documented safe only for one concurrent stream per connection)" };
         var connectionsOption = new Option<int>("--connections", ["-c"]) { DefaultValueFactory = (r) => 1, Description = "Total number of connections to keep open" };
         var warmupOption = new Option<int>("--warmup", ["-w"]) { DefaultValueFactory = (r) => 5, Description = "Duration of the warmup in seconds" };
         var durationOption = new Option<int>("--duration", ["-d"]) { DefaultValueFactory = (r) => 10, Description = "Duration of the test in seconds" };
@@ -102,6 +103,7 @@ class Program
         rootCommand.Add(udsFileNameOption);
         rootCommand.Add(namedPipeNameOption);
         rootCommand.Add(shmSegmentNameOption);
+        rootCommand.Add(shmSingleStreamOption);
         rootCommand.Add(connectionsOption);
         rootCommand.Add(warmupOption);
         rootCommand.Add(durationOption);
@@ -126,6 +128,7 @@ class Program
             _options.UdsFileName = context.GetValue(udsFileNameOption);
             _options.NamedPipeName = context.GetValue(namedPipeNameOption);
             _options.ShmSegmentName = context.GetValue(shmSegmentNameOption);
+            _options.ShmSingleStream = context.GetValue(shmSingleStreamOption);
             _options.Connections = context.GetValue(connectionsOption);
             _options.Warmup = context.GetValue(warmupOption);
             _options.Duration = context.GetValue(durationOption);
@@ -535,7 +538,11 @@ class Program
             // ConnectCallback - there is no connection for SocketsHttpHandler to
             // drive HTTP/2 over. It is terminal and must be returned here, before
             // the SocketsHttpHandler is constructed.
-            return new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!);
+            // Opt-in single-stream mode; unset keeps the library default (off).
+            return _options.ShmSingleStream
+                ? new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!,
+                    new Grpc.Net.SharedMemory.ShmClientTransportOptions { SingleStreamMode = true })
+                : new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!);
         }
 #endif
 
