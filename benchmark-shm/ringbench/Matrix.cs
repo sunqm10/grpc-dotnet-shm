@@ -132,14 +132,40 @@ sealed record CellSample(
     double ThroughputMBps,
     double CpuUsPerOp,
     double RssPeakMb,
-    long Ops);
+    long Ops,
+    double? SystemCpuPercent);
+
+/// <summary>
+/// What one matrix cell runs: arm, concurrency model, and the SHM settings
+/// that depend on them.
+/// </summary>
+sealed record MatrixCell(string Arm, string Model, int Concurrency, bool ShmSingleStream, ulong ShmRingBytes)
+{
+    public const string Multiplexed = "multiplexed";
+    public const string ClientsModel = "clients";
+
+    /// <summary>Connections, and client objects, the cell uses.</summary>
+    public int Clients => Model == ClientsModel ? Concurrency : 1;
+
+    /// <summary>
+    /// Single-stream mode is only valid with one stream per connection
+    /// (the gRFC's MaxStreams 1). Several concurrent calls on one connection
+    /// in single-stream mode is a non-compliant configuration: refuse it.
+    /// </summary>
+    public void Validate()
+    {
+        if (ShmSingleStream && Model == Multiplexed && Concurrency > 1)
+            throw new InvalidOperationException(
+                $"SHM single-stream mode with {Concurrency} concurrent calls on one connection is not a valid configuration.");
+    }
+}
 
 sealed class MatrixOptions
 {
     public string[] Transports = ["shm", "uds"];
     public string[] Workloads = ["unary", "streaming"];
     public int[] Payloads = [1, 1024, 16384, 65536, 262144, 1048576, 4194304];
-    public int[] Concurrency = [1, 8, 64];
+    public int[] Concurrency = [1, 10, 100, 1000];
     public double WarmupSeconds = 5;
     public double DurationSeconds = 30;
     public int Repetitions = 3;
@@ -151,6 +177,30 @@ sealed class MatrixOptions
     /// without redoing hours of completed work.
     /// </summary>
     public bool Resume;
+
+    /// <summary>"default" or "equal"; see Http2Parity.cs.</summary>
+    public string? Arm;
+
+    /// <summary>
+    /// multiplexed: one client, one connection, N concurrent calls, SHM
+    /// single-stream mode off. clients: N clients in this process, each with
+    /// its own channel and connection and one call in flight, SHM
+    /// single-stream mode on (one stream per connection is its valid use).
+    /// </summary>
+    public string[] Models = [MatrixCell.Multiplexed, MatrixCell.ClientsModel];
+
+    /// <summary>
+    /// SHM ring capacity for the clients model at HighConcurrency and above.
+    /// Each connection maps two rings; at the 64 MiB default, 1000 clients
+    /// would need 128 GiB of shared memory. Every other cell uses the default.
+    /// </summary>
+    public ulong ClientsRingBytes = 1024 * 1024;
+
+    /// <summary>At this concurrency and above only small payloads run.</summary>
+    public int HighConcurrency = 100;
+    public int HighConcurrencyMaxPayload = 65536;
+
+    public const ulong DefaultRingBytes = 64UL * 1024 * 1024;
 }
 
 static class MatrixRunner
@@ -166,7 +216,7 @@ static class MatrixRunner
         public long Ops;
     }
 
-    public static async Task RunAsync(MatrixOptions opt, Func<string, Task<BenchEnv>> startEnv)
+    public static async Task RunAsync(MatrixOptions opt, Func<string, MatrixCell, Task<BenchEnv>> startEnv)
     {
         var meta = BuildMetadata(opt);
         var runs = new List<Dictionary<string, object?>>();
@@ -199,10 +249,12 @@ static class MatrixRunner
                         dict["measured_at_commit"] = prevCommit;
                     }
                     runs.Add(dict);
+                    string model = r.TryGetProperty("concurrency_model", out var cm) && cm.GetString() is { } cms
+                        ? cms : MatrixCell.Multiplexed;
                     done.Add($"{r.GetProperty("transport").GetString()}/" +
                              $"{r.GetProperty("workload").GetString()}/" +
                              $"{r.GetProperty("payload_bytes").GetInt32()}B/" +
-                             $"c{r.GetProperty("concurrency").GetInt32()}");
+                             $"c{r.GetProperty("concurrency").GetInt32()}/{model}");
                 }
                 if (root.TryGetProperty("skipped", out var sk))
                     foreach (var s in sk.EnumerateArray())
@@ -239,18 +291,44 @@ static class MatrixRunner
         // to 2x across days on one machine while UDS barely moved; measuring
         // every SHM cell before every UDS cell would put the two halves of a
         // ratio more than an hour apart. Adjacent, any drift hits both sides.
+        foreach (var model in opt.Models)
         foreach (var workload in opt.Workloads)
         foreach (var payload in opt.Payloads)
         foreach (var conc in opt.Concurrency)
         foreach (var transport in opt.Transports)
         {
             {
-                string cellId = $"{transport}/{workload}/{payload}B/c{conc}";
+                string cellId = $"{transport}/{workload}/{payload}B/c{conc}/{model}";
                 if (done.Contains(cellId))
                 {
                     Console.WriteLine($"  {cellId}: already measured, skipping");
                     continue;
                 }
+
+                // Cells the matrix deliberately does not run, recorded so the
+                // gap is explicit rather than silent.
+                string? notRun = null;
+                if (conc >= opt.HighConcurrency && payload > opt.HighConcurrencyMaxPayload)
+                    notRun = $"not in matrix: at concurrency >= {opt.HighConcurrency} only payloads up to " +
+                             $"{opt.HighConcurrencyMaxPayload} B run (total run time; scaling shows in small messages)";
+                else if (model == MatrixCell.Multiplexed && workload == "streaming"
+                         && conc > Http2Parity.MaxConcurrentStreams)
+                    notRun = $"not runnable: one connection carries at most {Http2Parity.MaxConcurrentStreams} " +
+                             $"concurrent streams on both transports, so {conc} long-lived streaming calls cannot " +
+                             "all be open on it (the rest would wait for slots that never free)";
+                if (notRun != null)
+                {
+                    if (!skipped.Any(x => x.StartsWith(cellId + ":", StringComparison.Ordinal)))
+                        skipped.Add($"{cellId}: {notRun}");
+                    continue;
+                }
+
+                var cell = new MatrixCell(
+                    opt.Arm!, model, conc,
+                    ShmSingleStream: model == MatrixCell.ClientsModel,
+                    ShmRingBytes: model == MatrixCell.ClientsModel && conc >= opt.HighConcurrency
+                        ? opt.ClientsRingBytes : MatrixOptions.DefaultRingBytes);
+                cell.Validate();
                 var samples = new List<CellSample>();
 
                 // One fresh client/server process pair per cell.
@@ -271,7 +349,7 @@ static class MatrixRunner
                 BenchEnv? env = null;
                 try
                 {
-                    env = await startEnv(transport).ConfigureAwait(false);
+                    env = await startEnv(transport, cell).ConfigureAwait(false);
 
                     // Streaming opens its streams ONCE for the whole cell.
                     //
@@ -290,7 +368,7 @@ static class MatrixRunner
                     if (string.Equals(workload, "streaming", StringComparison.Ordinal))
                     {
                         calls = new List<Grpc.Core.AsyncDuplexStreamingCall<SimpleRequest, SimpleResponse>>();
-                        for (int i = 0; i < conc; i++) calls.Add(env.Client.StreamingCall());
+                        for (int i = 0; i < conc; i++) calls.Add(env.Clients[i % env.Clients.Count].StreamingCall());
                     }
 
                     try
@@ -324,7 +402,12 @@ static class MatrixRunner
                                 : ex.GetType().Name + ": " + ex.Message;
                             Console.WriteLine($"  {cellId} rep{rep + 1}: FAILED ({why})");
                             skipped.Add($"{cellId} rep{rep + 1}: {why}");
-                            break; // abandon remaining reps for this cell
+                            // A timeout may have left the pair wedged: abandon
+                            // the cell. Any other failure (an RPC error) is
+                            // recorded and the next repetition runs. Streaming
+                            // cells reuse their streams, which a failure kills.
+                            if (ex is OperationCanceledException || calls != null)
+                                break;
                         }
                     }
                     }
@@ -352,7 +435,7 @@ static class MatrixRunner
                 }
 
                 if (samples.Count > 0)
-                    runs.Add(BuildRun(workload, transport, payload, conc, opt, samples));
+                    runs.Add(BuildRun(workload, transport, payload, cell, opt, samples));
                 Checkpoint();
             }
         }
@@ -410,7 +493,6 @@ static class MatrixRunner
         List<Grpc.Core.AsyncDuplexStreamingCall<SimpleRequest, SimpleResponse>>? calls,
         CancellationToken ct)
     {
-        var client = env.Client;
         var req = new SimpleRequest
         {
             ResponseSize = payloadBytes,
@@ -422,19 +504,22 @@ static class MatrixRunner
         if (string.Equals(workload, "unary", StringComparison.Ordinal))
         {
             // Warmup: same shape as the measured phase, nothing recorded.
-            await RunUnaryPhaseAsync(client, req, concurrency, warmupS, record: false, ct)
+            await RunUnaryPhaseAsync(env.Clients, req, concurrency, warmupS, record: false, ct)
                 .ConfigureAwait(false);
 
             double cpuBefore = CaptureCpuUs(env.ServerProcess);
+            var sysBefore = SystemCpu.Take();
             rss.Start();
             var sw = Stopwatch.StartNew();
-            var states = await RunUnaryPhaseAsync(client, req, concurrency, durationS, record: true, ct)
+            var states = await RunUnaryPhaseAsync(env.Clients, req, concurrency, durationS, record: true, ct)
                 .ConfigureAwait(false);
             sw.Stop();
             rss.Stop();
+            var sysAfter = SystemCpu.Take();
             double cpuAfter = CaptureCpuUs(env.ServerProcess);
 
-            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb);
+            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb,
+                SystemCpu.BusyPercent(sysBefore, sysAfter));
         }
 
         if (string.Equals(workload, "streaming", StringComparison.Ordinal))
@@ -447,22 +532,29 @@ static class MatrixRunner
                 .ConfigureAwait(false);
 
             double cpuBefore = CaptureCpuUs(env.ServerProcess);
+            var sysBefore = SystemCpu.Take();
             rss.Start();
             var sw = Stopwatch.StartNew();
             var states = await RunStreamingPhaseAsync(calls, req, durationS, record: true, ct)
                 .ConfigureAwait(false);
             sw.Stop();
             rss.Stop();
+            var sysAfter = SystemCpu.Take();
             double cpuAfter = CaptureCpuUs(env.ServerProcess);
 
-            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb);
+            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb,
+                SystemCpu.BusyPercent(sysBefore, sysAfter));
         }
 
         throw new ArgumentException($"Unknown workload '{workload}'", nameof(workload));
     }
 
+    /// <param name="clients">
+    /// Worker i calls on clients[i % count]: one shared client in the
+    /// multiplexed model, a client of its own in the clients model.
+    /// </param>
     static async Task<WorkerState[]> RunUnaryPhaseAsync(
-        BenchmarkService.BenchmarkServiceClient client, SimpleRequest req,
+        IReadOnlyList<BenchmarkService.BenchmarkServiceClient> clients, SimpleRequest req,
         int concurrency, double seconds, bool record, CancellationToken ct)
     {
         var states = new WorkerState[concurrency];
@@ -473,6 +565,7 @@ static class MatrixRunner
         for (int i = 0; i < concurrency; i++)
         {
             var st = states[i];
+            var client = clients[i % clients.Count];
             tasks[i] = Task.Run(async () =>
             {
                 while (NowTicks() < deadline)
@@ -484,8 +577,10 @@ static class MatrixRunner
                     // that never completes used to hang the worker forever and
                     // the cell budget never fired - one such hang stalled a
                     // full matrix run for half an hour before it was noticed.
+                    if (H2Diag.Enabled) Interlocked.Increment(ref H2Diag.ClientStarted);
                     using var call = client.UnaryCallAsync(req, cancellationToken: ct);
                     await call.ResponseAsync.WaitAsync(ct).ConfigureAwait(false);
+                    if (H2Diag.Enabled) Interlocked.Increment(ref H2Diag.ClientCompleted);
                     long t1 = NowTicks();
                     if (record) st.Hist.Record(TicksToNs(t1 - t0));
                     st.Ops++;
@@ -541,7 +636,7 @@ static class MatrixRunner
 
     static CellSample Summarize(
         WorkerState[] states, TimeSpan elapsed, int payloadBytes,
-        double cpuDeltaUs, double rssPeakMb)
+        double cpuDeltaUs, double rssPeakMb, double? systemCpuPercent)
     {
         var merged = new LatencyHistogram();
         long ops = 0;
@@ -565,7 +660,8 @@ static class MatrixRunner
             mbps,
             cpuPerOp,
             rssPeakMb,
-            ops);
+            ops,
+            systemCpuPercent);
     }
 
     // ------------------------------------------------------------------
@@ -583,16 +679,24 @@ static class MatrixRunner
     }
 
     static Dictionary<string, object?> BuildRun(
-        string workload, string transport, int payload, int conc,
+        string workload, string transport, int payload, MatrixCell cell,
         MatrixOptions opt, List<CellSample> samples)
     {
-        var (ring, window, frame) = TransportShape(transport);
+        var h2 = Http2Parity.Describe(transport, cell.Arm, cell.ShmRingBytes);
+        var c2s = (Dictionary<string, object?>)h2["client_to_server"]!;
+        var cpu = samples.Where(s => s.SystemCpuPercent.HasValue).Select(s => s.SystemCpuPercent!.Value).ToList();
+        double? sysCpu = cpu.Count > 0 ? Round3(Median(cpu)) : null;
+        bool shm = transport == "shm";
         return new Dictionary<string, object?>
         {
             ["workload"] = workload,
             ["transport"] = transport,
             ["payload_bytes"] = payload,
-            ["concurrency"] = conc,
+            ["concurrency"] = cell.Concurrency,
+            ["arm"] = cell.Arm,
+            ["concurrency_model"] = cell.Model,
+            ["connections"] = cell.Clients,
+            ["shm_single_stream"] = shm ? cell.ShmSingleStream : null,
             ["warmup_s"] = opt.WarmupSeconds,
             ["duration_s"] = opt.DurationSeconds,
             ["repetitions"] = samples.Count,
@@ -606,42 +710,21 @@ static class MatrixRunner
             ["throughput_mb_per_s"] = Round3(Median(samples.Select(s => s.ThroughputMBps))),
             ["throughput_counts_both_directions"] = false,
             ["cpu_us_per_op"] = Round3(Median(samples.Select(s => s.CpuUsPerOp))),
+            // Machine-wide: busy percent of all logical CPUs during the
+            // measurement window (median over repetitions).
+            ["system_cpu_percent"] = sysCpu,
+            ["system_cpu_busy_cores"] = sysCpu is { } p ? Round3(p / 100.0 * Environment.ProcessorCount) : null,
             ["rss_peak_mb"] = Round3(Median(samples.Select(s => s.RssPeakMb))),
-            ["ring_bytes"] = ring,
-            ["stream_window_bytes"] = window,
-            ["max_frame_bytes"] = frame,
+            ["ring_bytes"] = shm ? (long)cell.ShmRingBytes : null,
+            // Contract fields, request direction; both directions are in http2.
+            ["stream_window_bytes"] = c2s["stream_window"],
+            ["max_frame_bytes"] = c2s["max_frame"],
+            ["http2"] = h2,
             ["ops_total"] = samples.Sum(s => s.Ops),
         };
     }
 
     static double Round3(double v) => Math.Round(v, 3);
-
-    /// <summary>
-    /// Flow-control / buffer shape actually in effect for a transport, so the
-    /// gRFC reader can tell a fair-arm cell from a tuned-arm one without
-    /// reverse-engineering the flags.
-    /// </summary>
-    static (long? Ring, long? Window, long? Frame) TransportShape(string transport)
-    {
-        if (string.Equals(transport, "shm", StringComparison.Ordinal))
-        {
-            long ring = (long)ShmBenchConfig.RingCapacityBytes;
-            long window = ShmConstants.InitialWindowSize;
-            // FairMaxFramePayload is int.MaxValue when unset; the writer then
-            // clamps to the protocol max and the ring geometry. Report the
-            // value that actually binds.
-            long frame = ShmConstants.FairMaxFramePayload == int.MaxValue
-                ? Math.Min(128L * 1024 * 1024, ring / 3)
-                : ShmConstants.FairMaxFramePayload;
-            return (ring, window, frame);
-        }
-
-        // UDS / TCP ride Kestrel + SocketsHttpHandler. There is no ring, and
-        // grpc-dotnet exposes no knob for SETTINGS_MAX_FRAME_SIZE, so the H2
-        // spec default of 16 KiB always binds.
-        long? udsWindow = ShmBenchConfig.WindowOverrideBytes;
-        return (null, udsWindow, 16384);
-    }
 
     static Dictionary<string, object?> BuildMetadata(MatrixOptions opt)
     {
@@ -663,14 +746,45 @@ static class MatrixRunner
             ["cpu"] = CpuName(),
             ["cores"] = PhysicalCores(),
             ["threads"] = Environment.ProcessorCount,
-            ["arm"] = ShmBenchConfig.FairMode ? "fair" : "tuned",
+            ["arm"] = opt.Arm,
             ["process_model"] = "separate",
+            ["concurrency_models"] = new Dictionary<string, object?>
+            {
+                ["multiplexed"] = "one client, one connection, N concurrent calls; SHM single-stream mode off; " +
+                                  "above 100 calls the excess queue for stream slots on both transports",
+                ["clients"] = "N clients in one client process, each with its own channel and connection and one " +
+                              "call in flight; SHM single-stream mode on",
+            },
+            ["clients_ring_bytes_at_high_concurrency"] = (long)opt.ClientsRingBytes,
+            ["high_concurrency_rule"] = $"concurrency >= {opt.HighConcurrency} runs payloads up to {opt.HighConcurrencyMaxPayload} B only",
+            ["spin"] = SpinState(),
+            ["system_cpu_method"] = OperatingSystem.IsWindows()
+                ? "GetSystemTimes, busy percent of all logical CPUs over the measurement window"
+                : "/proc/stat aggregate, busy percent of all logical CPUs over the measurement window",
             // When the run started. Small-message SHM latency drifted by up to
             // 2x between measurement days on the same machine while UDS barely
             // moved, so cells measured on different days must not be mixed.
             ["started_utc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
         };
     }
+
+    /// <summary>
+    /// Spin and yield behaviour in effect. The run refuses to start if any
+    /// SHM_* variable is set, so these are the library defaults.
+    /// </summary>
+    static Dictionary<string, object?> SpinState() => new()
+    {
+        ["SHM_WRITER_SPIN_ITERATIONS"] = Environment.GetEnvironmentVariable("SHM_WRITER_SPIN_ITERATIONS"),
+        ["SHM_WIN_ALLOW_SPIN"] = Environment.GetEnvironmentVariable("SHM_WIN_ALLOW_SPIN"),
+        ["SHM_EVENTFD_WAKE"] = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE"),
+        ["writer_loop_spin_iterations"] = ShmConstants.WriterLoopSpinIterations,
+        ["ring_wait_adaptive_spin"] = OperatingSystem.IsWindows()
+            ? "off (Windows default; SHM_WIN_ALLOW_SPIN unset)"
+            : "ON: Linux futex path spins 2000-10000 iterations before blocking; no switch except SHM_EVENTFD_WAKE=1",
+        ["single_stream_idle_yield"] = "one Thread.Yield per writer idle->block transition, only on single-stream connections (clients model)",
+        ["mres_default_spin"] = ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
+        ["deferred_frame_busy_wait"] = "known: the writer loop does not block while frames are parked for flow control; rare at a 32 MiB window",
+    };
 
     static (string Commit, bool Dirty) ResolveCommit(MatrixOptions opt)
     {

@@ -36,6 +36,10 @@ using Microsoft.Extensions.Logging;
 // Ensure enough thread pool threads for benchmark operations
 ThreadPool.SetMinThreads(200, 200);
 
+// Diagnostic HTTP/2 frame trail, only with RINGBENCH_H2DIAG_DIR set (H2Diag.cs).
+if (!args.Contains("--server"))
+    H2Diag.StartClient();
+
 var measurementTimeout = TimeSpan.FromMinutes(15);
 
 string outDir = Path.Combine("benchmark-shm", "out");
@@ -216,6 +220,47 @@ for (int i = 0; i < args.Length; i++)
         matrixOptions.CommitOverride = args[++i];
     if (args[i] == "--matrix-resume")
         matrixOptions.Resume = true;
+    if (args[i] == "--matrix-arm")
+        matrixOptions.Arm = args[++i].ToLowerInvariant();
+    if (args[i] == "--matrix-models")
+        matrixOptions.Models = SplitCsv(args[++i]);
+    if (args[i] == "--matrix-clients-ring-bytes")
+        matrixOptions.ClientsRingBytes = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
+    if (args[i] == "--matrix-high-concurrency")
+        matrixOptions.HighConcurrency = int.Parse(args[++i], CultureInfo.InvariantCulture);
+    if (args[i] == "--matrix-high-concurrency-max-payload")
+        matrixOptions.HighConcurrencyMaxPayload = int.Parse(args[++i], CultureInfo.InvariantCulture);
+    // Server side of a matrix cell (passed by StartMatrixServer).
+    if (args[i] == "--arm")
+        ShmBenchConfig.Arm = args[++i].ToLowerInvariant();
+    if (args[i] == "--ring-bytes")
+        ShmBenchConfig.RingCapacityBytes = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
+}
+
+// The gRFC G3 matrix runs one of two arms (Http2Parity.cs). Either way the
+// SHM side runs at its profile defaults, so no SHM_* variable may be set and
+// none of the legacy tuning flags may be used: they would change what is
+// being measured. Checked in the client and in every server process.
+if (matrixMode || Http2Parity.IsArm(ShmBenchConfig.Arm))
+{
+    var arm = matrixMode ? matrixOptions.Arm : ShmBenchConfig.Arm;
+    if (!Http2Parity.IsArm(arm))
+    {
+        Console.Error.WriteLine("--matrix requires --matrix-arm default|equal.");
+        Environment.Exit(2);
+    }
+    var leaked = Environment.GetEnvironmentVariables().Keys.Cast<string>()
+        .Where(k => k.StartsWith("SHM_", StringComparison.Ordinal)).OrderBy(k => k).ToList();
+    var legacy = new[] { "--fair", "--jumbo", "--jumbo32", "--probe-window", "--spin", "--inline-rx" }
+        .Where(args.Contains).ToList();
+    if (leaked.Count > 0 || legacy.Count > 0)
+    {
+        Console.Error.WriteLine("The matrix runs SHM at its profile defaults; refusing to run with " +
+            string.Join(", ", leaked.Select(k => $"{k}={Environment.GetEnvironmentVariable(k)}").Concat(legacy)) + ".");
+        Environment.Exit(2);
+    }
+    ShmBenchConfig.Arm = arm;
+    Http2Parity.ApplyProcessSettings(arm!);
 }
 
 static string[] SplitCsv(string s) =>
@@ -253,12 +298,11 @@ if (cleaned > 0)
 // TryRemoveSegmentsByPrefix sweep above.
 if (matrixMode)
 {
-    await MatrixRunner.RunAsync(matrixOptions, async transport => transport switch
+    await MatrixRunner.RunAsync(matrixOptions, async (transport, cell) => transport switch
     {
-        "tcp" => await StartTcpEnv(),
-        "uds" => await StartUdsEnv(),
-        "shm" => await StartShmEnv(),
-        _ => throw new ArgumentException($"Unknown transport '{transport}'"),
+        "uds" => await StartUdsMatrixEnv(cell),
+        "shm" => await StartShmMatrixEnv(cell),
+        _ => throw new ArgumentException($"The matrix runs shm and uds, not '{transport}'"),
     });
     return;
 }
@@ -809,6 +853,129 @@ async Task<BenchEnv> StartShmEnv()
     }
 }
 
+// ----------------------------------------------------------------------------
+// gRFC G3 matrix environments: one server process per cell, and either one
+// client (multiplexed: one connection, N concurrent calls) or N clients
+// (clients: N connections, one call each).
+// ----------------------------------------------------------------------------
+
+static IEnumerable<string> MatrixServerArgs(MatrixCell cell)
+{
+    yield return "--arm";
+    yield return cell.Arm;
+    yield return "--ring-bytes";
+    yield return cell.ShmRingBytes.ToString(CultureInfo.InvariantCulture);
+    if (!cell.ShmSingleStream)
+        yield return "--no-single-stream";
+}
+
+static GrpcChannelOptions MatrixChannelOptions(HttpMessageHandler handler) => new()
+{
+    HttpHandler = handler,
+    DisposeHttpClient = true,
+    MaxReceiveMessageSize = 512 * 1024 * 1024,
+    MaxSendMessageSize = 512 * 1024 * 1024,
+};
+
+// Opens every client's connection before the cell is measured, ONE AT A TIME.
+// The SHM control segment is a single SPSC ring pair shared by every dialer:
+// concurrent CONNECTs from separate clients corrupt it or consume each
+// other's ACCEPT (the pool serialises dials only within one handler). Dialing
+// sequentially avoids that; setup is outside the measured window either way.
+// UDS gets the same treatment so both transports start a cell identically.
+static async Task ConnectAllAsync(IReadOnlyList<BenchmarkService.BenchmarkServiceClient> clients)
+{
+    var sw = Stopwatch.StartNew();
+    foreach (var c in clients)
+        await WaitForServerReadyAsync(c, TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+    if (clients.Count > 1)
+        Console.WriteLine($"  connected {clients.Count} clients in {sw.Elapsed.TotalSeconds:F1}s");
+}
+
+async Task<BenchEnv> StartUdsMatrixEnv(MatrixCell cell)
+{
+    cell.Validate();
+    string sockPath = GetUdsPath();
+    try { if (File.Exists(sockPath)) File.Delete(sockPath); } catch { }
+    var serverProcess = StartServerProcess("uds", udsPath: sockPath, extraArgs: MatrixServerArgs(cell));
+    var channels = new List<GrpcChannel>();
+    try
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+        while (!File.Exists(sockPath) && DateTime.UtcNow < deadline)
+            await Task.Delay(20).ConfigureAwait(false);
+
+        // Separate SocketsHttpHandler instances never share a connection.
+        for (int i = 0; i < cell.Clients; i++)
+            channels.Add(GrpcChannel.ForAddress("http://localhost",
+                MatrixChannelOptions(Http2Parity.NewUdsHandler(sockPath, cell.Arm))));
+        var clients = channels.Select(c => new BenchmarkService.BenchmarkServiceClient(c)).ToList();
+        await ConnectAllAsync(clients).ConfigureAwait(false);
+
+        return new BenchEnv("uds", clients, channels, async () =>
+        {
+            foreach (var c in channels) c.Dispose();
+            await StopServerProcessAsync(serverProcess).ConfigureAwait(false);
+            try { if (File.Exists(sockPath)) File.Delete(sockPath); } catch { }
+        }, serverProcess);
+    }
+    catch
+    {
+        foreach (var c in channels) c.Dispose();
+        await StopServerProcessAsync(serverProcess).ConfigureAwait(false);
+        try { if (File.Exists(sockPath)) File.Delete(sockPath); } catch { }
+        throw;
+    }
+}
+
+async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
+{
+    cell.Validate();
+    var segmentName = $"bench_shm_{Environment.ProcessId}_{Guid.NewGuid():N}";
+    Segment.TryRemoveSegment(segmentName);
+    Segment.TryRemoveSegment(segmentName + "_ctl");
+    var serverProcess = StartServerProcess("shm", segmentName: segmentName, extraArgs: MatrixServerArgs(cell));
+    var channels = new List<GrpcChannel>();
+    try
+    {
+        for (int i = 0; i < cell.Clients; i++)
+        {
+            var handler = new ShmControlHandler(segmentName, new ShmClientTransportOptions
+            {
+                SingleStreamMode = cell.ShmSingleStream,
+                RingCapacity = cell.ShmRingBytes,
+                // One connection per client in both models. In the
+                // multiplexed model this keeps all N calls on one connection
+                // (beyond the 100-stream limit they queue, as they do on
+                // SocketsHttpHandler) instead of the pool opening more.
+                MaxConnectionCount = 1,
+                ConnectTimeout = TimeSpan.FromSeconds(120),
+            });
+            channels.Add(GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(handler)));
+        }
+        var clients = channels.Select(c => new BenchmarkService.BenchmarkServiceClient(c)).ToList();
+        await ConnectAllAsync(clients).ConfigureAwait(false);
+
+        return new BenchEnv("shm", clients, channels, async () =>
+        {
+            foreach (var c in channels) c.Dispose();
+            await StopServerProcessAsync(serverProcess).ConfigureAwait(false);
+            Segment.TryRemoveSegment(segmentName);
+            Segment.TryRemoveSegment(segmentName + "_ctl");
+            Segment.TryRemoveSegmentsByPrefix(segmentName);
+        }, serverProcess);
+    }
+    catch
+    {
+        foreach (var c in channels) c.Dispose();
+        await StopServerProcessAsync(serverProcess).ConfigureAwait(false);
+        Segment.TryRemoveSegment(segmentName);
+        Segment.TryRemoveSegment(segmentName + "_ctl");
+        Segment.TryRemoveSegmentsByPrefix(segmentName);
+        throw;
+    }
+}
+
 static int GetAvailablePort()
 {
     using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -816,7 +983,8 @@ static int GetAvailablePort()
     return ((IPEndPoint)listener.LocalEndpoint).Port;
 }
 
-static Process StartServerProcess(string transport, int? port = null, string? segmentName = null, string? udsPath = null)
+static Process StartServerProcess(string transport, int? port = null, string? segmentName = null, string? udsPath = null,
+    IEnumerable<string>? extraArgs = null)
 {
     int currentPid = Environment.ProcessId;
     var assemblyPath = typeof(BenchmarkServiceImpl).Assembly.Location;
@@ -888,6 +1056,11 @@ static Process StartServerProcess(string transport, int? port = null, string? se
     if (ShmBenchConfig.InlineReceive)
     {
         argParts.Add("--inline-rx");
+    }
+
+    if (extraArgs != null)
+    {
+        argParts.AddRange(extraArgs);
     }
 
     var psi = new ProcessStartInfo
@@ -1106,6 +1279,7 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
 
         var builder = WebApplication.CreateBuilder(Array.Empty<string>());
         builder.Logging.ClearProviders();
+        H2Diag.StartServer(builder.Logging);
         builder.Services.AddGrpc(o =>
         {
             o.MaxReceiveMessageSize = 512 * 1024 * 1024;
@@ -1127,6 +1301,13 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
             // SHM speedup on Windows ~2x and contradicted the contract's
             // definition of tuned as "each side at its defaults". Linux was
             // unaffected (465 / 473 / 462 us).
+            if (Http2Parity.IsArm(ShmBenchConfig.Arm))
+            {
+                // gRFC G3 matrix: Kestrel defaults (default arm) or raised to
+                // the SHM profile (equal arm). See Http2Parity.cs.
+                Http2Parity.ApplyKestrel(k.Limits, ShmBenchConfig.Arm!);
+                return;
+            }
             if (ShmBenchConfig.WindowOverrideBytes.HasValue)
             {
                 var winBytes = Math.Min(ShmBenchConfig.WindowOverrideBytes.Value, H2WindowMax);
@@ -1171,7 +1352,11 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
     Segment.TryRemoveSegment(segmentName);
     Segment.TryRemoveSegment(segmentName + "_ctl");
 
-    var server = new ShmGrpcServer(segmentName, ringCapacity: ShmBenchConfig.RingCapacityBytes, singleStreamMode: ShmBenchConfig.SingleStream, pooledDeserialization: !ShmBenchConfig.FairMode,
+    // In a matrix arm the server keeps the library default for pooled
+    // deserialisation (off); only the ring size and single-stream mode vary,
+    // per cell.
+    var server = new ShmGrpcServer(segmentName, ringCapacity: ShmBenchConfig.RingCapacityBytes, singleStreamMode: ShmBenchConfig.SingleStream,
+        pooledDeserialization: !Http2Parity.IsArm(ShmBenchConfig.Arm) && !ShmBenchConfig.FairMode,
         maxReceiveMessageSize: 0, // unlimited for benchmark
         inlineReceiveContinuations: ShmBenchConfig.InlineReceive);
 
@@ -1753,6 +1938,7 @@ sealed class BenchmarkServiceImpl : BenchmarkService.BenchmarkServiceBase
 {
     public override Task<SimpleResponse> UnaryCall(SimpleRequest request, ServerCallContext context)
     {
+        if (H2Diag.Enabled) Interlocked.Increment(ref H2Diag.ServerHandled);
         return Task.FromResult(new SimpleResponse { Payload = MakePayload(request.ResponseSize) });
     }
 
@@ -1781,6 +1967,9 @@ sealed class BenchmarkServiceImpl : BenchmarkService.BenchmarkServiceBase
 static class ShmBenchConfig
 {
     public static bool SingleStream = true;
+
+    // gRFC G3 matrix arm ("default" | "equal"), or null for the legacy sweeps.
+    public static string? Arm;
 
     // --fair flag: disables SHM-specific allocation optimizations so the
     // comparison vs TCP / UDS reflects on-wire and wake-mechanism cost
@@ -1865,16 +2054,25 @@ static class PayloadCache
 sealed class BenchEnv : IAsyncDisposable
 {
     public string Transport { get; }
-    public BenchmarkService.BenchmarkServiceClient Client { get; }
-    public GrpcChannel Channel { get; }
+    public BenchmarkService.BenchmarkServiceClient Client => Clients[0];
+    public GrpcChannel Channel => Channels[0];
+    /// <summary>One per connection: one in the multiplexed model, N in the clients model.</summary>
+    public IReadOnlyList<BenchmarkService.BenchmarkServiceClient> Clients { get; }
+    public IReadOnlyList<GrpcChannel> Channels { get; }
     public Process? ServerProcess { get; }
     private readonly Func<Task> _cleanup;
 
     public BenchEnv(string transport, BenchmarkService.BenchmarkServiceClient client, GrpcChannel channel, Func<Task> cleanup, Process? serverProcess = null)
+        : this(transport, new[] { client }, new[] { channel }, cleanup, serverProcess)
+    {
+    }
+
+    public BenchEnv(string transport, IReadOnlyList<BenchmarkService.BenchmarkServiceClient> clients,
+        IReadOnlyList<GrpcChannel> channels, Func<Task> cleanup, Process? serverProcess = null)
     {
         Transport = transport;
-        Client = client;
-        Channel = channel;
+        Clients = clients;
+        Channels = channels;
         _cleanup = cleanup;
         ServerProcess = serverProcess;
     }
