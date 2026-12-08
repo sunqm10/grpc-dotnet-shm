@@ -15,7 +15,11 @@ reported as a supplementary series only.
 | `ringbench/` | **live** | The benchmark suite. `RingBench.cs` (legacy sweep) + `Matrix.cs` (gRFC G3 contract sweep). |
 | `benchmark_runner.py` | **live** | Drives the matrix run and generates all plots. |
 | `compare_results.py`, `analyze_speedup.py`, `compare_runs.py` | **live** | Post-hoc analysis over `results.json`. |
-| `out/` | **live** | Results and plots, one subdirectory per platform / run. |
+| `run_official_harness.py` | **live** | Drives the upstream gRPC perf harness (`../perf/benchmarkapps`) over SHM and UDS, in place of crank. |
+| `check_consistency.py` | **live** | Flags cells measured while the machine was disturbed. Run it on every new tuned/fair pair. |
+| `merge_results.py` | **live** | Folds a re-measured subset into a results file, stamping `measured_at_commit`. |
+| `results/` | **live, committed** | The gRFC G3 results and their report, `results/README.md`. Start there. |
+| `out/` | **live, git-ignored** | Scratch output and plots from local runs. |
 | `client/`, `server/` | **dead** | A superseded two-project harness. Not built, not referenced, no test coverage. Do not revive. |
 | `run_benchmarks.sh` | **dead** | Driver for the dead harness. |
 
@@ -62,12 +66,34 @@ Add `--fair` for the fair arm (see *Config arms* below). Every cell is run
 | `--matrix-reps` | Repetitions per cell | 3 |
 | `--matrix-out` | Path of the `results.json` to write | `results.json` |
 | `--matrix-commit` | Override the recorded commit SHA | from `git` |
+| `--matrix-resume` | Keep cells already in the output file; measure only the rest | off |
+| `--no-single-stream` | Turn off SHM single-stream mode (on by default in ringbench) | on |
 
-A cell that stalls is abandoned after `3 x (warmup + duration) + 120 s`, the
-transport environment is rebuilt, and the failure is recorded in the `skipped`
-array of `results.json` rather than killing a multi-hour run.
+Each cell runs in a **fresh client/server process pair** (long-lived processes
+accumulate dead Large Object Heap buffers under Server GC and were OOM-killed),
+and each cell's transports run **back to back** so the two halves of a ratio are
+minutes apart. The file records `started_utc`. Results are written after every
+cell, so an interrupted run loses nothing; resume it with `--matrix-resume`.
 
-### 2. Legacy sweep
+A cell that stalls is abandoned after `3 x (warmup + duration) + 120 s` and the
+failure is recorded in the `skipped` array rather than killing the run.
+
+### 2. Official gRPC perf harness
+
+The upstream `perf/benchmarkapps` apps, driven over SHM and UDS with the same
+contract matrix and output schema. This is the defaults-vs-defaults comparison.
+
+```bash
+python -I run_official_harness.py --out results/official/<os>/results.json
+python -I run_official_harness.py --out <path> --shm-single-stream --concurrency 1
+```
+
+`--shm-single-stream` turns on SHM single-stream mode on both peers; the
+library documents it as safe only at concurrency 1. The driver parses
+`GrpcClient --latency` output verbatim and rejects any repetition with a failed
+call inside the measurement window. It needs both apps built in Release first.
+
+### 3. Legacy sweep
 
 The original iteration-count sweep (`unary` / `streaming` / `--concurrent`).
 Still useful for quick A/B work on a single transport; it has **no percentiles
@@ -120,14 +146,25 @@ Both arms are reported, because neither alone is honest on its own.
 |---|---|---|
 | SHM initial window | 32 MiB | 65535 B |
 | SHM max frame payload | ring-bound (~21 MiB) | 16384 B |
-| UDS/TCP initial window | Kestrel default (128 MiB) | 65535 B |
+| UDS/TCP initial window | Kestrel default | 65535 B |
 | Pooled deserialization | on | off |
+| SHM single-stream mode | **on** | **on** |
 
 `fair` pins both sides to the HTTP/2 spec defaults (RFC 7540 §6.9.2) so the
 comparison reflects wire and wake-up cost rather than SHM-only buffer tuning.
-`tuned` is what each transport does out of the box. UDS/TCP frame size stays at
-the 16 KiB spec default in both arms because grpc-dotnet exposes no knob for
-`SETTINGS_MAX_FRAME_SIZE`.
+UDS/TCP frame size stays at the 16 KiB spec default in both arms because
+grpc-dotnet exposes no knob for `SETTINGS_MAX_FRAME_SIZE`.
+
+**Neither arm is "each side at its defaults".** Both run SHM in single-stream
+mode, which is off by default in the library and documented as safe only for
+one stream per connection; ringbench runs it at concurrency 8 and 64 too. For a
+defaults-vs-defaults comparison use the official harness. Single-stream mode is
+also what makes SHM's small messages fast: turning it off alone moves Windows
+unary 1 B c1 from 65 to 136 us.
+
+UDS used to run with a 128 MiB Kestrel window in the tuned arm. That is not a
+Kestrel default, and on Windows it doubled small-message UDS latency; it was
+removed in `f6730112`.
 
 ## Plots and analysis
 
@@ -166,8 +203,32 @@ ls /dev/shm | grep bench_shm_     # Linux
 On Windows, segments are backed by the pagefile and disappear when the last
 handle closes, so a leak only survives as long as a stuck process does.
 
+## Before trusting a run
+
+- **Check it for disturbance.** On a shared development machine a whole
+  segment of a run can be slowed while its repetitions still agree with each
+  other. `python -I check_consistency.py <tuned.json> <fair.json>` compares
+  cells that must match across the arms and flags the rest.
+- **Do not mix measurement days in one comparison.** Small-message SHM latency
+  drifted by up to 2x across days on the same machine while UDS barely moved.
+- **Check for impossible numbers.** Throughput beyond the machine's memory
+  bandwidth means calls were failing fast and being counted; that is how a
+  4 MiB message-size-limit failure first showed up.
+
 ## Known issues
 
+See `results/README.md` for the full list with evidence. In short:
+
+- **Rare SHM stall on Linux, fair profile.** 2 of 23 repetitions of large unary
+  at concurrency 8/64 timed out after the `a387c7da` fix; none of 24 on
+  Windows. Not yet investigated.
+- **Small window without a frame cap.** `SHM_INITIAL_WINDOW=65535` without
+  `SHM_FAIR_MAX_FRAME` makes unary at concurrency 8 fail with "Unavailable:
+  Error starting gRPC call". Not used by either arm.
+- **UDS unary 256 KiB timeouts** recur in both suites on both platforms. SHM
+  never failed in those cells.
+- **`ENVIRONMENT_VARIABLES.md` is wrong** where it says no flow-control mismatch
+  can deadlock; one could, until the chunk-to-window fix.
 - **1000 concurrent streams abort on Linux** (`EXIT 134`). Not reproduced on the
   current branch, and the original failure was on an abandoned experimental
   commit. The contract matrix tops out at concurrency 64, which stays under the
