@@ -111,6 +111,26 @@ public class FlowControlProfileTests
             "--require-peer-close-detection", "true");
     }
 
+    /// <summary>
+    /// A 65535 stream window without the matching 16 KiB frame cap, 8
+    /// concurrent 64 KiB unary calls: no call completes, in single-stream and
+    /// multiplexed mode alike. One such call alone works
+    /// (<see cref="WindowSmallerThanMessage_SingleUnary_Completes"/>).
+    /// Deployments cannot reach this (the profile fixes the window), but the
+    /// benchmark and test knobs can.
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    [Ignore("Known defect, not yet fixed: small window without a frame cap hangs concurrent large unary calls.")]
+    public void SmallWindowWithoutFrameCap_ConcurrentUnary(bool singleStream)
+    {
+        RunScenario("concurrent-unary",
+            env: new() { ["SHM_INITIAL_WINDOW"] = FairWindow, ["SHM_FAIR_MAX_FRAME"] = null },
+            "--expect-window", FairWindow,
+            "--single-stream", singleStream.ToString(),
+            "--concurrency", "8", "--payload", "65536", "--seconds", "3", "--min-calls", "1");
+    }
+
     private static void RunScenario(string scenario, Dictionary<string, string?> env, params string[] args)
     {
         var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
