@@ -39,8 +39,8 @@ These are read-once-at-load knobs that override otherwise-baked-in defaults. Set
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SHM_INITIAL_WINDOW` | `33554432` (32 MiB) | Initial per-stream HTTP/2 send window (= per-stream `InFlow` limit and `WindowUpdateBatchThreshold` denominator). Capped to `int.MaxValue`. Smaller values force more frequent WU emissions; larger values reduce WU overhead but risk OOM if the peer is slow. |
-| `SHM_WRITER_SPIN_ITERATIONS` | `3000` (= `SpinIterationsDefault`, capped at `SpinIterationsMax=10000`) | Spin budget for the WriterLoop before falling through to a kernel wait. Increase to trade CPU for tighter ping-pong latency under low-contention bench workloads; decrease to give CPU back to other work. |
+| `SHM_INITIAL_WINDOW` | `33554432` (32 MiB) | **Test and benchmark knob, not a deployment setting** (see below). Initial per-stream HTTP/2 window (= per-stream `InFlow` limit and `WindowUpdateBatchThreshold` denominator). Capped to `int.MaxValue`. Both peers read it from their own environment, nothing is negotiated, so they must agree. |
+| `SHM_WRITER_SPIN_ITERATIONS` | `0` (no spin; capped at `SpinIterationsMax=10000`) | Spin budget for the WriterLoop before falling through to a kernel wait. Positive values trade CPU for tighter ping-pong latency under low-contention bench workloads. Unrelated to the ring's adaptive wait spin (`SpinIterationsDefault`, see *Production default summary*). |
 | `SHM_RECEIVE_STRIPER` | unset (= enabled) | **Opt-OUT** knob. Set to `0` to disable the per-connection `ReceiveStriper` stripe-thread dispatch (fan-out across N work threads). Default-on because the striper is the only way to keep ~1000+ concurrent streams unblocked when one stream's user code stalls. Disable for single-stream micro-benchmarks where the striper hop is measurable. |
 | `SHM_LPM_ASSERT_LOG` | unset | Path of a file to append `[SHM_LPM_ASSERT] ...` diagnostic lines to. When unset, the assertions still throw + log to stderr; setting a path adds file-based persistence for postmortem analysis. Used to catch the rare "declared=0, payload all-zero" framer corruption signature. |
 | `SHM_DIAG_STRIPER=1` | Enables `ReceiveStriper.GetDiagCounters()` per-stripe enqueue + dispatch counters. Used to verify even fan-out across stripes when investigating tail-latency outliers. |
@@ -56,20 +56,40 @@ a reviewer can compare against TCP/UDS on equal terms.
 | `SHM_FAIR_MAX_FRAME` | `16384` | Caps the per-DATA-frame payload at the HTTP/2 spec default `SETTINGS_MAX_FRAME_SIZE`. Large messages are split into multiple H2 DATA frames, the same way TCP/UDS gRPC would. Also gates off the `Channel<InboundFrame>` inline-continuation fast-path (`SHM_CHANNEL_INLINE`) and the server's HEADERS+DATA+Trailers coalescing so each frame is dispatched separately like TCP/UDS. |
 | `SHM_DISABLE_POOLED_DESER` | `1` | Suppresses the `IPooledDeserializer` fast-path on the client so the client falls back to the stock `Grpc.Net.Client` buffered codec (which TCP/UDS use). Removes one allocation-pool advantage SHM has by default. |
 
-> ℹ️ **Interop note.** `--fair` is interop-compatible with peers in any
-> mode (default or `--fair`). Per-stream HTTP/2 flow control is active
-> on both sides via `InFlow` / `TrInFlow` and a `WindowUpdateBatchThreshold`-
-> driven drip path, so there is no FC mismatch to deadlock on.
-> Connection-level FC remains elided in all modes (the ring's `WaitForSpace`
-> provides connection-wide back-pressure).
+> ⚠️ **These are test and benchmark knobs.** The gRFC's SHM/H2-1 profile
+> fixes the flow-control parameters (32 MiB stream window, 2^31-1
+> connection window, 2^24-1 maximum frame payload); deployments MUST NOT
+> change them. `SHM_INITIAL_WINDOW` and `SHM_FAIR_MAX_FRAME` exist so tests
+> and benchmarks can run the transport under HTTP/2 spec-default limits.
+>
+> **Mismatched or reduced settings have deadlocked.** Nothing is
+> negotiated: each peer reads these variables from its own environment, so
+> both must be set identically. Earlier versions of this note said no
+> flow-control mismatch could deadlock; that was wrong. With
+> `SHM_INITIAL_WINDOW` below the message size, a sender reserved the whole
+> message against the window in one request that could never be granted
+> and hung on the first call; and under `--fair`, unary responses larger
+> than the remaining window lost their tail at concurrency 8 and above.
+> Both are fixed and covered by `FlowControlProfileTests`. One case is
+> still open: `SHM_INITIAL_WINDOW=65535` **without** `SHM_FAIR_MAX_FRAME`
+> makes 8 concurrent unary calls of 64 KiB or more hang, none completing
+> (`FlowControlProfileTests.SmallWindowWithoutFrameCap_ConcurrentUnary`,
+> ignored until fixed). Use the two together or not at all.
+>
+> Connection-level FC remains elided in all modes (the ring's
+> `WaitForSpace` provides connection-wide back-pressure).
 
 ## Production default summary
 
 With no environment variables set, the transport runs:
 
-- **No spin wait** on Windows (matches Linux eventfd protocol).
+- **No spin wait** on Windows: the ring's adaptive wait spin is off
+  unless `SHM_WIN_ALLOW_SPIN=1`, and the WriterLoop spin is 0.
 - **Futex-based** wake on Linux (eventfd path is opt-in via
-  `SHM_EVENTFD_WAKE`).
+  `SHM_EVENTFD_WAKE`). The futex path **does** spin before blocking: the
+  ring's adaptive wait spins 2,000-10,000 iterations
+  (`SpinIterationsDefault` = 3,000 to start), with no switch to turn it
+  off. The eventfd path does not spin.
 - **Per-stream HTTP/2 flow control active** with a 32 MiB initial
   window (`InFlow` / `TrInFlow` + WU emission at limit/4). Connection-
   level FC remains elided — the ring's `WaitForSpace` provides
