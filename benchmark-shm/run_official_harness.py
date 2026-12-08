@@ -252,19 +252,26 @@ def uds_path(name):
 
 
 def cleanup_shm(segment):
-    """Remove both the data segment and its _ctl companion.
+    """Remove the segment, its _ctl companion and every per-connection segment.
 
-    On Windows the segments are pagefile-backed and vanish with the last
-    handle, so there is nothing to do once the server process is gone. On
-    Linux they live in /dev/shm and leak unless removed explicitly.
+    Segments are files on both platforms: /dev/shm/grpc_shm_<name>* on Linux,
+    %TEMP%/grpc_shm_<name>* on Windows. They outlive the processes unless
+    removed, and a 1000-client cell leaves 1000 of them (2 GB at a 1 MiB
+    ring). A file still mapped by an exiting process cannot be deleted on
+    Windows, so retry briefly.
     """
-    if not sys.platform.startswith("linux"):
-        return
-    for f in Path("/dev/shm").glob(f"*{segment}*"):
-        try:
-            f.unlink()
-        except OSError:
-            pass
+    import tempfile
+    root = Path("/dev/shm") if sys.platform.startswith("linux") else Path(tempfile.gettempdir())
+    for attempt in range(20):
+        left = 0
+        for f in root.glob(f"grpc_shm_{segment}*"):
+            try:
+                f.unlink()
+            except OSError:
+                left += 1
+        if not left:
+            return
+        time.sleep(0.25)
 
 
 def kestrel_args(arm):

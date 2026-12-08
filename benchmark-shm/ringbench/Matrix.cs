@@ -346,6 +346,11 @@ static class MatrixRunner
                 // This also makes rss_peak_mb a per-cell number instead of the
                 // running high-water mark of every cell measured before it.
                 ReclaimHeap();
+                // Segments of earlier cells: a mapped file cannot be deleted on
+                // Windows, so the end-of-cell cleanup can miss a few while
+                // handles close. By now they are closed. Unswept, a full matrix
+                // leaves tens of GB of segment files behind.
+                Segment.TryRemoveSegmentsByPrefix($"bench_shm_{Environment.ProcessId}_");
                 BenchEnv? env = null;
                 try
                 {
@@ -440,6 +445,8 @@ static class MatrixRunner
             }
         }
 
+        ReclaimHeap();
+        Segment.TryRemoveSegmentsByPrefix($"bench_shm_{Environment.ProcessId}_");
         meta["runs"] = runs;
         if (skipped.Count > 0) meta["skipped"] = skipped;
         meta["complete"] = true;
