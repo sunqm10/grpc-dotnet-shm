@@ -41,7 +41,10 @@ public class Program
         {
             int? maxMessageSize = int.TryParse(GetArg(args, "--maxMessageSize"), out var max) ? max : null;
             var singleStream = args.Contains("--shmSingleStream", StringComparer.OrdinalIgnoreCase);
-            RunSharedMemoryServerAsync(shmSegmentName!, maxMessageSize, singleStream).GetAwaiter().GetResult();
+            // Opt-in ring size; unset keeps the library default (64 MiB). A
+            // client asking for less gets min(client, server).
+            ulong? ringBytes = ulong.TryParse(GetArg(args, "--shmRingBytes"), out var rb) ? rb : null;
+            RunSharedMemoryServerAsync(shmSegmentName!, maxMessageSize, singleStream, ringBytes).GetAwaiter().GetResult();
             return;
         }
 
@@ -61,7 +64,7 @@ public class Program
         return null;
     }
 
-    private static async Task RunSharedMemoryServerAsync(string segmentName, int? maxMessageSize, bool singleStream)
+    private static async Task RunSharedMemoryServerAsync(string segmentName, int? maxMessageSize, bool singleStream, ulong? ringBytes)
     {
         // Both the data segment and its control segment must be removed, before
         // and after: leaving "<name>_ctl" behind leaks it.
@@ -74,6 +77,7 @@ public class Program
         // singleStream is opt-in (--shmSingleStream); both peers must enable it
         // for the connection to negotiate it. Off is the library default.
         await using var server = new Grpc.Net.SharedMemory.ShmGrpcServer(segmentName,
+            ringCapacity: ringBytes ?? 64UL * 1024 * 1024,
             singleStreamMode: singleStream,
             maxReceiveMessageSize: maxMessageSize ?? 4 * 1024 * 1024,
             maxSendMessageSize: maxMessageSize ?? int.MaxValue);
@@ -187,6 +191,20 @@ public class Program
 
                     // Other gRPC servers don't include a server header
                     options.AddServerHeader = false;
+
+                    // Opt-in HTTP/2 limits (--h2StreamWindow, --h2ConnectionWindow,
+                    // --h2MaxFrameSize, --h2MaxStreams, --h2HeaderTableSize), used
+                    // to raise UDS to the shared memory transport's settings for a
+                    // like-for-like comparison. Unset keeps Kestrel's defaults.
+                    var h2 = options.Limits.Http2;
+                    if (int.TryParse(config["h2StreamWindow"], out var sw)) h2.InitialStreamWindowSize = sw;
+                    if (int.TryParse(config["h2ConnectionWindow"], out var cw)) h2.InitialConnectionWindowSize = cw;
+                    if (int.TryParse(config["h2MaxFrameSize"], out var mf)) h2.MaxFrameSize = mf;
+                    if (int.TryParse(config["h2MaxStreams"], out var ms)) h2.MaxStreamsPerConnection = ms;
+                    if (int.TryParse(config["h2HeaderTableSize"], out var ht)) h2.HeaderTableSize = ht;
+                    Console.WriteLine($"Kestrel HTTP/2 limits: stream_window={h2.InitialStreamWindowSize} " +
+                        $"connection_window={h2.InitialConnectionWindowSize} max_frame_size={h2.MaxFrameSize} " +
+                        $"max_streams={h2.MaxStreamsPerConnection} header_table_size={h2.HeaderTableSize}");
                 });
 
                 webBuilder.UseSockets(options =>

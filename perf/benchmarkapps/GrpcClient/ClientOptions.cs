@@ -27,6 +27,10 @@ public class ClientOptions
     public string? NamedPipeName { get; set; }
     public string? ShmSegmentName { get; set; }
     public bool ShmSingleStream { get; set; }
+    public ulong? ShmRingBytes { get; set; }
+    public int? ShmMaxConnections { get; set; }
+    public int? Http2StreamWindow { get; set; }
+    public bool Preconnect { get; set; }
     public int Connections { get; set; }
     public int Warmup { get; set; }
     public int Duration { get; set; }

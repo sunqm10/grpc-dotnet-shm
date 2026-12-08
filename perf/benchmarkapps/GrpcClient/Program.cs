@@ -41,6 +41,7 @@ namespace GrpcClient;
 class Program
 {
     private static List<ChannelBase> _channels = null!;
+    private static bool s_loggedHttp2Settings;
     private static List<object> _locks = null!;
     private static List<int> _requestsPerConnection = null!;
     private static List<int> _errorsPerConnection = null!;
@@ -104,6 +105,14 @@ class Program
         rootCommand.Add(namedPipeNameOption);
         rootCommand.Add(shmSegmentNameOption);
         rootCommand.Add(shmSingleStreamOption);
+        var shmRingBytesOption = new Option<ulong?>("--shmRingBytes") { Description = "Shared memory ring capacity per direction (library default 64 MiB)" };
+        var shmMaxConnectionsOption = new Option<int?>("--shmMaxConnections") { Description = "Shared memory connections per handler (library default: unlimited, pool grows)" };
+        var h2StreamWindowOption = new Option<int?>("--h2StreamWindow") { Description = "SocketsHttpHandler.InitialHttp2StreamWindowSize" };
+        rootCommand.Add(shmRingBytesOption);
+        rootCommand.Add(shmMaxConnectionsOption);
+        rootCommand.Add(h2StreamWindowOption);
+        var preconnectOption = new Option<bool>("--preconnect") { DefaultValueFactory = (r) => false, Description = "Open every connection, one at a time, before the scenario starts" };
+        rootCommand.Add(preconnectOption);
         rootCommand.Add(connectionsOption);
         rootCommand.Add(warmupOption);
         rootCommand.Add(durationOption);
@@ -129,6 +138,10 @@ class Program
             _options.NamedPipeName = context.GetValue(namedPipeNameOption);
             _options.ShmSegmentName = context.GetValue(shmSegmentNameOption);
             _options.ShmSingleStream = context.GetValue(shmSingleStreamOption);
+            _options.ShmRingBytes = context.GetValue(shmRingBytesOption);
+            _options.ShmMaxConnections = context.GetValue(shmMaxConnectionsOption);
+            _options.Http2StreamWindow = context.GetValue(h2StreamWindowOption);
+            _options.Preconnect = context.GetValue(preconnectOption);
             _options.Connections = context.GetValue(connectionsOption);
             _options.Warmup = context.GetValue(warmupOption);
             _options.Duration = context.GetValue(durationOption);
@@ -173,6 +186,11 @@ class Program
             }
 
             CreateChannels();
+
+            if (_options.Preconnect)
+            {
+                await PreconnectAsync();
+            }
 
             await StartScenario();
 
@@ -476,6 +494,33 @@ class Program
         }
     }
 
+    // Opens each channel's connection with one call, sequentially, before the
+    // scenario. Connections are otherwise opened lazily by the first calls of
+    // the warmup, all at once. The shared memory transport's control segment
+    // is a single-producer ring shared by every dialer, so concurrent dials
+    // from separate channels race; one at a time they do not. Not measured.
+    private static async Task PreconnectAsync()
+    {
+        var sw = Stopwatch.StartNew();
+        foreach (var channel in _channels)
+        {
+            var client = new BenchmarkService.BenchmarkServiceClient(channel);
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await client.UnaryCallAsync(new SimpleRequest(), deadline: DateTime.UtcNow.AddSeconds(30));
+                    break;
+                }
+                catch (RpcException) when (attempt < 5)
+                {
+                    await Task.Delay(100);
+                }
+            }
+        }
+        Log($"Preconnected {_channels.Count} connection(s) in {sw.Elapsed.TotalSeconds:F1}s");
+    }
+
     private static ChannelBase CreateChannel(string target)
     {
         var useTls = _options.Protocol == "h2" || _options.Protocol == "h3";
@@ -538,11 +583,28 @@ class Program
             // ConnectCallback - there is no connection for SocketsHttpHandler to
             // drive HTTP/2 over. It is terminal and must be returned here, before
             // the SocketsHttpHandler is constructed.
-            // Opt-in single-stream mode; unset keeps the library default (off).
-            return _options.ShmSingleStream
-                ? new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!,
-                    new Grpc.Net.SharedMemory.ShmClientTransportOptions { SingleStreamMode = true })
-                : new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!);
+            // Opt-in settings; each unset keeps the library default.
+            var shmOptions = new Grpc.Net.SharedMemory.ShmClientTransportOptions();
+            if (_options.ShmSingleStream)
+            {
+                // Single-stream mode is only valid with one stream per
+                // connection; refuse a configuration that would multiplex.
+                if (_options.Streams > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"--shmSingleStream with --streams {_options.Streams}: single-stream mode allows one stream per connection.");
+                }
+                shmOptions.SingleStreamMode = true;
+            }
+            if (_options.ShmRingBytes is ulong ring)
+            {
+                shmOptions.RingCapacity = ring;
+            }
+            if (_options.ShmMaxConnections is int maxConnections)
+            {
+                shmOptions.MaxConnectionCount = maxConnections;
+            }
+            return new Grpc.Net.SharedMemory.ShmControlHandler(_options.ShmSegmentName!, shmOptions);
         }
 #endif
 
@@ -562,6 +624,25 @@ class Program
         {
             var connectionFactory = new UnixDomainSocketConnectionFactory(new UnixDomainSocketEndPoint(ResolveUdsPath(_options.UdsFileName)));
             httpClientHandler.ConnectCallback = connectionFactory.ConnectAsync;
+        }
+
+        if (_options.Http2StreamWindow is int window)
+        {
+            // Above 16 MiB this needs the process-wide maximum raised first
+            // (DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_FLOWCONTROL_MAXSTREAMWINDOWSIZE),
+            // otherwise the setter throws.
+            httpClientHandler.InitialHttp2StreamWindowSize = window;
+        }
+        if (!s_loggedHttp2Settings)
+        {
+            s_loggedHttp2Settings = true;
+            var dynamicOff = AppContext.TryGetSwitch("System.Net.SocketsHttpHandler.Http2FlowControl.DisableDynamicWindowSizing", out var off) && off
+                || string.Equals(Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2FLOWCONTROL_DISABLEDYNAMICWINDOWSIZING"), "true", StringComparison.OrdinalIgnoreCase)
+                || Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2FLOWCONTROL_DISABLEDYNAMICWINDOWSIZING") == "1";
+            Log($"SocketsHttpHandler HTTP/2: initial_stream_window={httpClientHandler.InitialHttp2StreamWindowSize} " +
+                $"dynamic_window_sizing={(dynamicOff ? "off" : "on")} " +
+                $"max_stream_window={Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_FLOWCONTROL_MAXSTREAMWINDOWSIZE") ?? "default"} " +
+                $"multiple_connections={httpClientHandler.EnableMultipleHttp2Connections}");
         }
         else if (!string.IsNullOrEmpty(_options.NamedPipeName))
         {

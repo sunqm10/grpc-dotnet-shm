@@ -4,21 +4,27 @@
 Long runs on a shared development machine can pass through periods where
 everything is slower - a background job, a power-plan change. Repetitions
 inside such a period agree with each other, so the runner cannot see it.
-What exposes it is a cell that must come out the same in two arms but does not.
+What exposes it is a pair of cells that must come out the same but do not.
 
-ringbench's tuned and fair arms configure UDS identically except for the HTTP/2
-window. For 1 B and 1 KiB messages at concurrency 1 and 8 the window cannot
-bind, so the two arms' UDS latency must agree. A disagreement beyond the
-tolerance means one arm was measured while the machine was disturbed.
+Pairs checked, for the default/equal arms of one suite (ringbench or the
+official harness):
 
-Concurrency 64 is excluded: 64 streams of 1 KiB already exceed the fair arm's
-65535-byte connection window, so a fair-arm slowdown there is flow control
-doing its job, not a disturbance.
+  1. SHM, every cell present in both arms. The arms configure SHM
+     identically (its profile is fixed; only UDS changes), so SHM must agree
+     everywhere.
+  2. UDS 1 B and 1 KiB at concurrency 1 across the arms. The arms differ only
+     in HTTP/2 windows, which cannot bind for one small message in flight.
+  3. UDS concurrency 1, multiplexed vs clients, within each arm. Both are one
+     connection with one call in flight on an identically configured UDS.
+
+A ratio outside the tolerance means one side was measured while the machine
+was disturbed; re-measure that stretch. Pass --legacy TUNED FAIR to run the
+check used for the retired tuned/fair arms instead.
 
 Usage:
-    python -I check_consistency.py TUNED.json FAIR.json [--tolerance 0.2]
+    python -I check_consistency.py DEFAULT.json EQUAL.json [--tolerance 0.2]
 
-Exit status is 1 if any cell is flagged.
+Exit status is 1 if any pair is flagged.
 """
 
 import argparse
@@ -29,38 +35,72 @@ import sys
 def index(path):
     with open(path, encoding="utf-8") as f:
         runs = json.load(f)["runs"]
-    return {(r["workload"], r["transport"], r["payload_bytes"], r["concurrency"]): r
-            for r in runs}
+    return {(r["workload"], r["transport"], r["payload_bytes"], r["concurrency"],
+             r.get("concurrency_model", "multiplexed")): r for r in runs}
+
+
+def p50(run):
+    return run["latency_us"]["p50"]
+
+
+def compare(label_a, a, label_b, b, pairs, tolerance, title):
+    print(f"\n{title}")
+    print(f"{'cell':44}{label_a:>11}{label_b:>11}{'ratio':>8}")
+    flagged = checked = 0
+    for key in pairs:
+        if key not in a or key not in b:
+            continue
+        x, y = p50(a[key]), p50(b[key])
+        if not x or not y:
+            continue
+        ratio = x / y
+        bad = abs(ratio - 1) > tolerance
+        flagged += bad
+        checked += 1
+        name = f"{key[0]}/{key[1]}/{key[2]}B/c{key[3]}/{key[4]}"
+        print(f"{name:44}{x:>11.1f}{y:>11.1f}{ratio:>8.2f}{'  <-- DISTURBED' if bad else ''}")
+    print(f"  {checked} pair(s) checked, {flagged} flagged")
+    return flagged
+
+
+def legacy(args):
+    tuned, fair = index(args.a), index(args.b)
+    keys = [(w, "uds", p, c, "multiplexed") for w in ("unary", "streaming") for c in (1, 8) for p in (1, 1024)]
+    return compare("tuned us", tuned, "fair us", fair, keys, args.tolerance,
+                   "UDS small messages, tuned vs fair (retired arms)")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("tuned")
-    ap.add_argument("fair")
+    ap.add_argument("a", metavar="DEFAULT.json")
+    ap.add_argument("b", metavar="EQUAL.json")
     ap.add_argument("--tolerance", type=float, default=0.2,
                     help="allowed relative difference (default 0.2 = 20%%)")
+    ap.add_argument("--legacy", action="store_true", help="the two files are the retired tuned and fair arms")
     args = ap.parse_args()
 
-    tuned, fair = index(args.tuned), index(args.fair)
-    flagged = 0
-    print(f"{'cell':32}{'tuned us':>10}{'fair us':>10}{'ratio':>8}")
-    for workload in ("unary", "streaming"):
-        for conc in (1, 8):
-            for payload in (1, 1024):
-                key = (workload, "uds", payload, conc)
-                if key not in tuned or key not in fair:
-                    print(f"{workload}/uds/{payload}B/c{conc}: missing from one arm")
-                    continue
-                t = tuned[key]["latency_us"]["p50"]
-                f = fair[key]["latency_us"]["p50"]
-                ratio = t / f
-                bad = abs(ratio - 1) > args.tolerance
-                flagged += bad
-                mark = "  <-- DISTURBED" if bad else ""
-                print(f"{workload + '/uds/' + str(payload) + 'B/c' + str(conc):32}"
-                      f"{t:>10.1f}{f:>10.1f}{ratio:>8.2f}{mark}")
-    print(f"\n{flagged} cell(s) flagged")
+    if args.legacy:
+        flagged = legacy(args)
+    else:
+        d, e = index(args.a), index(args.b)
+        shm = sorted(k for k in d if k[1] == "shm" and k in e)
+        flagged = compare("default us", d, "equal us", e, shm, args.tolerance,
+                          "1. SHM, default vs equal (identical SHM configuration)")
+        uds_small = [(w, "uds", p, 1, m) for w in ("unary", "streaming") for p in (1, 1024)
+                     for m in ("multiplexed", "clients")]
+        flagged += compare("default us", d, "equal us", e, uds_small, args.tolerance,
+                           "2. UDS 1 B / 1 KiB at concurrency 1, default vs equal")
+        for name, arm in (("default", d), ("equal", e)):
+            mux = {k[:4]: v for k, v in arm.items() if k[1] == "uds" and k[3] == 1 and k[4] == "multiplexed"}
+            cli = {k[:4]: v for k, v in arm.items() if k[1] == "uds" and k[3] == 1 and k[4] == "clients"}
+            keys = sorted(set(mux) & set(cli))
+            a = {k + ("c1",): mux[k] for k in keys}
+            b = {k + ("c1",): cli[k] for k in keys}
+            flagged += compare("mux us", a, "clients us", b, [k + ("c1",) for k in keys], args.tolerance,
+                               f"3. UDS concurrency 1, multiplexed vs clients ({name} arm)")
+
+    print(f"\n{flagged} pair(s) flagged")
     sys.exit(1 if flagged else 0)
 
 
