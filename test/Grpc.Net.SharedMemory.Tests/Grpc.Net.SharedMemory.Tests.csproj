@@ -14,6 +14,11 @@
 
     <!-- Test project: don't promote warnings to errors. -->
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+
+    <!-- FlowControlProfileScenarios.Main lets the tests re-launch this assembly
+         as a child process with a different SHM flow-control profile. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <StartupObject>Grpc.Net.SharedMemory.Tests.FlowControlProfileScenarios</StartupObject>
   </PropertyGroup>
 
   <!-- Mirror the library's platform DefineConstants so tests that need
