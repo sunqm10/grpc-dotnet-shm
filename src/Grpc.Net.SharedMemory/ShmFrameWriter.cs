@@ -197,7 +197,27 @@ internal sealed class ShmFrameWriter : IDisposable
     // StoreLoad race on ARM64 where WriterLoop and inline writer both
     // missed each other's stores and concurrently called ReserveWrite,
     // producing the "Unknown H2 frame type 0x20" demo hang.
+    //
+    // Values: 0 free, 1 held, LeaseClosed after shutdown. Shutdown cleanup
+    // (WriterLoop exit, Dispose) closes the lease with TryCloseLease before
+    // it touches the ring or _deferred: it waits for an inline writer that
+    // is mid-write, and no inline writer can take the lease afterwards.
     private int _inlineWriterActive;
+    private const int LeaseClosed = 2;
+
+    // How long shutdown cleanup waits for an inline writer to release the
+    // lease. An inline writer holds it for one frame write; it holds it
+    // longer only when blocked on a full ring, i.e. the peer stopped reading.
+    private static readonly TimeSpan s_shutdownLeaseTimeout = TimeSpan.FromSeconds(1);
+
+    // Set (with a full fence) when WriterLoop has exited. ExecuteInline's slow
+    // path reads it after publishing _inlineAction; WriterLoop sets it before
+    // abandoning any pending action. One side always sees the other.
+    private int _writerExited;
+    // Set by WriterLoop when it abandons a pending ExecuteInline action at
+    // exit instead of running it; read by that caller under _inlineActionLock.
+    private volatile bool _inlineActionAbandoned;
+
     private volatile bool _singleStreamMode;
 
     // Diagnostic counters (env-gated SHM_DIAG_WRITERLOOP=1) for assessing
@@ -711,10 +731,11 @@ internal sealed class ShmFrameWriter : IDisposable
                     // through ExecuteInline, which sets _inlineAction and
                     // signals us. Execute it under our lease so all ring
                     // writes are serialized.
-                    var inlineAction = _inlineAction;
+                    // Exchange, not read-then-clear: ExecuteInline may
+                    // reclaim its action concurrently at shutdown.
+                    var inlineAction = Interlocked.Exchange(ref _inlineAction, null);
                     if (inlineAction != null)
                     {
-                        _inlineAction = null;
                         // Snapshot + clear the reader-Thread-origin flag
                         // before invoking the action, so DrainAllQueued
                         // observes it correctly during execution. Cleared
@@ -897,57 +918,145 @@ internal sealed class ShmFrameWriter : IDisposable
                 }
             }
 
-            // Drain remaining entries after _completed is set.
-            DrainControlFrames();
-            while (_queue.TryDequeue(out batch[0]))
+            // Shutdown. Drain what is still queued and release what can no
+            // longer be written. Inline writers (HALFCLOSE, TRAILERS,
+            // DrainAllQueued) write the ring and mutate _deferred on their own
+            // threads while holding the lease, so this thread is not the sole
+            // writer of either: take the lease and close it for good first.
+            if (TryCloseLease(s_shutdownLeaseTimeout))
             {
-                var count = 1;
-                while (count < maxBatch && _queue.TryDequeue(out batch[count]))
-                    count++;
-                FlushBatch(batch, count);
-            }
-            DrainControlFrames();
-
-            // BUG-FIX (round-10 Opus #6): drain _deferred too on writer
-            // exit. Any FC-parked entries left in the dictionary hold
-            // pooled ReturnToPool buffers (leak) AND CompletionSignal
-            // MRESes that callers (EnqueueZeroCopyAndWait) are awaiting
-            // — without this drain those callers block forever on the
-            // post-cancel `token.Signal.Wait()` (which has no
-            // CancellationToken and no timeout). The existing Dispose-
-            // side drain only runs when writerDone == true; this
-            // ensures parked waiters are released even on the writerDone
-            // path that exits cleanly before Dispose's drain block.
-            // Safe to walk without locking: we are the sole writer of
-            // _deferred (this thread) and we are about to exit.
-            if (_deferredCount > 0)
-            {
-                foreach (var kvp in _deferred)
+                DrainControlFrames();
+                while (_queue.TryDequeue(out batch[0]))
                 {
-                    var queue = kvp.Value;
-                    foreach (var parked in queue)
-                    {
-                        if (parked.ReturnToPool != null)
-                            ArrayPool<byte>.Shared.Return(parked.ReturnToPool);
-                        parked.CompletionSignal?.Set();
-                    }
-                    queue.Clear();
+                    var count = 1;
+                    while (count < maxBatch && _queue.TryDequeue(out batch[count]))
+                        count++;
+                    FlushBatch(batch, count);
                 }
-                _deferred.Clear();
-                _deferredCount = 0;
-            }
+                DrainControlFrames();
 
-            // SAW-WriterLoop shutdown safety: ensure any signals
-            // deferred by the final FlushBatch are actually delivered
-            // so peer readers see the last bytes before we exit.
-            if (s_sawWriterLoop && _pendingDeferredSignal)
+                // BUG-FIX (round-10 Opus #6): release _deferred too. Parked
+                // entries hold pooled buffers (leak) and CompletionSignal
+                // MRESes that EnqueueZeroCopyAndWait callers block on with no
+                // timeout. Dispose's own release only runs when writerDone.
+                ReleaseDeferredLocked();
+
+                // SAW-WriterLoop shutdown safety: ensure any signals
+                // deferred by the final FlushBatch are actually delivered
+                // so peer readers see the last bytes before we exit.
+                if (s_sawWriterLoop && _pendingDeferredSignal)
+                {
+                    _pendingDeferredSignal = false;
+                    _ring.FireDeferredSignalIfWaiters();
+                }
+            }
+            else
             {
-                _pendingDeferredSignal = false;
-                _ring.FireDeferredSignalIfWaiters();
+                // An inline writer kept the lease past the timeout, normally
+                // blocked on a full ring because the peer stopped reading.
+                // Leave the ring alone; wake parked callers.
+                ReleaseUnwrittenBestEffort();
             }
         }
         catch (OperationCanceledException) { }
         catch (RingClosedException) { }
+        finally
+        {
+            // Nobody will pick up an ExecuteInline action from here on.
+            Interlocked.Exchange(ref _writerExited, 1);
+            AbandonPendingInlineAction();
+        }
+    }
+
+    /// <summary>
+    /// Takes the writer lease and closes it permanently, waiting up to
+    /// <paramref name="timeout"/> for a current holder to release it.
+    /// </summary>
+    /// <returns>
+    /// True if the lease is closed and no inline writer can be active: closed
+    /// now by this call, or closed earlier. False on timeout.
+    /// </returns>
+    private bool TryCloseLease(TimeSpan timeout)
+    {
+        var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        while (true)
+        {
+            var prev = Interlocked.CompareExchange(ref _inlineWriterActive, LeaseClosed, 0);
+            if (prev == 0 || prev == LeaseClosed)
+                return true;
+            if (Environment.TickCount64 >= deadline)
+                return false;
+            // Shutdown only; a holder releases within one frame write.
+            Thread.Sleep(1);
+        }
+    }
+
+    /// <summary>
+    /// Returns the pooled buffers of all parked frames and sets their
+    /// completion signals. Caller must hold the closed lease
+    /// (<see cref="TryCloseLease"/>), so no inline writer can mutate
+    /// <see cref="_deferred"/> concurrently.
+    /// </summary>
+    private void ReleaseDeferredLocked()
+    {
+        if (_deferredCount == 0)
+            return;
+        foreach (var kvp in _deferred)
+        {
+            foreach (var parked in kvp.Value)
+            {
+                if (parked.ReturnToPool != null)
+                    ArrayPool<byte>.Shared.Return(parked.ReturnToPool);
+                parked.CompletionSignal?.Set();
+            }
+            kvp.Value.Clear();
+        }
+        _deferred.Clear();
+        _deferredCount = 0;
+    }
+
+    /// <summary>
+    /// Used when the lease could not be closed: something may still own the
+    /// ring or the parked frames, so buffers are not returned. Sets every
+    /// completion signal it can reach so no caller stays blocked. MRES.Set is
+    /// idempotent and thread-safe; a writer that completes an entry normally
+    /// just sets it again. Iterating <see cref="_deferred"/> may race a
+    /// mutation and throw; the waiters already reached stay woken.
+    /// </summary>
+    private void ReleaseUnwrittenBestEffort()
+    {
+        try
+        {
+            while (_queue.TryDequeue(out var entry))
+                entry.CompletionSignal?.Set();
+            while (_controlQueue.TryDequeue(out var ctlEntry))
+                ctlEntry.CompletionSignal?.Set();
+            if (_deferredCount > 0)
+            {
+                foreach (var kvp in _deferred)
+                {
+                    foreach (var parked in kvp.Value)
+                        parked.CompletionSignal?.Set();
+                }
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Concurrent Dictionary mutation during the walk. Best effort.
+        }
+    }
+
+    /// <summary>
+    /// Fails an ExecuteInline action that was handed to WriterLoop but will
+    /// never run because WriterLoop has exited.
+    /// </summary>
+    private void AbandonPendingInlineAction()
+    {
+        if (Interlocked.Exchange(ref _inlineAction, null) != null)
+        {
+            _inlineActionAbandoned = true;
+            try { _inlineSignal.Set(); } catch (ObjectDisposedException) { }
+        }
     }
 
     private void FlushBatch(FrameEntry[] batch, int count)
@@ -1794,6 +1903,8 @@ internal sealed class ShmFrameWriter : IDisposable
     /// </summary>
     internal void ExecuteInline(Action action)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _inlineWriterActive) == LeaseClosed, this);
+
         // Fast path: try to grab the writer lease directly. If WriterLoop
         // currently holds it (mid-batch), CAS fails and we fall back to
         // the slow path. No more _idleInWait pre-check (round-15: that
@@ -1823,11 +1934,17 @@ internal sealed class ShmFrameWriter : IDisposable
         lock (_inlineActionLock)
         {
             _inlineSignal.Reset();
-            _inlineAction = action;
+            _inlineActionAbandoned = false;
             // Propagate reader-Thread origin so the WriterLoop's drain
             // can defer foreign-stream Messages — see
             // _inlineActionOriginOnReader field comment for rationale.
             _inlineActionOriginOnReader = originOnReader;
+            // Full fence, paired with WriterLoop's exit: either WriterLoop
+            // sees this action (runs or abandons it, then signals), or we
+            // see _writerExited below and take the action back.
+            Interlocked.Exchange(ref _inlineAction, action);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _writerExited) != 0
+                && Interlocked.CompareExchange(ref _inlineAction, null, action) == action, this);
 
             // Always signal _readySignal regardless of _waiting state.
             // On Linux, checking _waiting before Set() creates a lost-wake
@@ -1846,6 +1963,9 @@ internal sealed class ShmFrameWriter : IDisposable
             // doesn't overwrite _inlineAction (and our pending _inlineSignal)
             // before WriterLoop processes ours.
             _inlineSignal.Wait(_ct);
+            var abandoned = _inlineActionAbandoned;
+            _inlineActionAbandoned = false;
+            ObjectDisposedException.ThrowIf(abandoned, this);
         }
     }
 
@@ -2794,8 +2914,12 @@ internal sealed class ShmFrameWriter : IDisposable
                 }
             }
 
-            // 4. Drain remaining entries.
-            if (writerDone)
+            // 4. Release what was never written. The queues are concurrent;
+            //    _deferred is not, and inline writers mutate it on their own
+            //    threads under the lease, so writerDone alone does not make it
+            //    safe to walk: close the lease first. WriterLoop normally
+            //    closed it already on its way out, having released _deferred.
+            if (writerDone && TryCloseLease(s_shutdownLeaseTimeout))
             {
                 while (_queue.TryDequeue(out var entry))
                 {
@@ -2810,83 +2934,21 @@ internal sealed class ShmFrameWriter : IDisposable
                     ctlEntry.CompletionSignal?.Set();
                 }
 
-                // 4b. Drain per-stream FC-parked entries in _deferred.
-                // Round-8 PR-C1: every parked FrameEntry may hold a pooled
-                // ReturnToPool buffer AND a CompletionSignal MRES that the
-                // caller is awaiting (EnqueueZeroCopyAndWait). Without this
-                // drain, sustained-load + abrupt connection teardown leaks
-                // both the pooled buffer (matches the bug class Go found in
-                // their session) AND blocks the waiter forever. Safe to
-                // walk without locking: writerDone implies the WriterLoop
-                // is the only writer of _deferred and has exited.
-                // Round-10 Opus #6: the WriterLoop now also drains
-                // _deferred on its own exit (see WriterLoop bottom), so
-                // this block is mostly redundant safety. Kept for the
-                // case writer exited via fault before reaching its own
-                // drain.
-                if (_deferredCount > 0)
-                {
-                    foreach (var kvp in _deferred)
-                    {
-                        var queue = kvp.Value;
-                        foreach (var parked in queue)
-                        {
-                            if (parked.ReturnToPool != null)
-                                ArrayPool<byte>.Shared.Return(parked.ReturnToPool);
-                            parked.CompletionSignal?.Set();
-                        }
-                        queue.Clear();
-                    }
-                    _deferred.Clear();
-                    _deferredCount = 0;
-                }
+                // 4b. Per-stream FC-parked entries (Round-8 PR-C1): each may
+                // hold a pooled buffer and a CompletionSignal a caller is
+                // blocked on. Covers a WriterLoop that exited by fault or
+                // cancellation before reaching its own release.
+                ReleaseDeferredLocked();
             }
             else
             {
-                // BUG-FIX (round-10 Opus #6): writer task did NOT exit
-                // within budget (typically: hung in a kernel ring-write
-                // syscall because peer reader stopped). We cannot safely
-                // free pooled buffers (writer may still own them), but we
-                // CAN at minimum signal the CompletionSignal MRESes of
-                // parked _deferred entries so any caller stuck in
-                // EnqueueZeroCopyAndWait's post-cancel `token.Signal.Wait()`
-                // (no timeout, no CT) wakes up instead of blocking
-                // indefinitely. MRES.Set is idempotent + thread-safe; a
-                // racing writer that completes the entry naturally just
-                // re-Sets harmlessly. Iteration may throw
-                // InvalidOperationException if the writer concurrently
-                // mutates the Dictionary — swallow and accept (best
-                // effort; the waiters that we did wake are still better
-                // off than zero waiters). Same for _queue and
-                // _controlQueue: TryDequeue is concurrent-safe so we can
-                // wake their CompletionSignals too.
-                try
-                {
-                    while (_queue.TryDequeue(out var entry))
-                    {
-                        entry.CompletionSignal?.Set();
-                    }
-                    while (_controlQueue.TryDequeue(out var ctlEntry))
-                    {
-                        ctlEntry.CompletionSignal?.Set();
-                    }
-                    if (_deferredCount > 0)
-                    {
-                        foreach (var kvp in _deferred)
-                        {
-                            foreach (var parked in kvp.Value)
-                            {
-                                parked.CompletionSignal?.Set();
-                            }
-                        }
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                    // Writer concurrently mutated the Dictionary during
-                    // our iteration. Best-effort — the waiters we did
-                    // reach were signalled.
-                }
+                // BUG-FIX (round-10 Opus #6): the writer task did not exit in
+                // time (typically hung in a ring write because the peer stopped
+                // reading), or an inline writer still holds the lease. Buffers
+                // may still be owned, so they are not freed, but every parked
+                // caller is woken: EnqueueZeroCopyAndWait's post-cancel
+                // `token.Signal.Wait()` has no timeout and no token.
+                ReleaseUnwrittenBestEffort();
             }
 
             _readySignal.Dispose();
