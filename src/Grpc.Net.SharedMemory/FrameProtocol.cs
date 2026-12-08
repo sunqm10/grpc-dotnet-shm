@@ -193,6 +193,15 @@ public static class FrameProtocol
             maxFramePayload = ShmConstants.FairMaxFramePayload;
         }
 
+        // Under flow control no single reservation may exceed the send window:
+        // it could never be granted (see ShmGrpcStream.ReserveSendQuotaOrBlock).
+        // Chunk to the window instead (RFC 9113 section 6.9.1).
+        if (fairStream != null && ShmConstants.InitialWindowSize > 0
+            && maxFramePayload > ShmConstants.InitialWindowSize)
+        {
+            maxFramePayload = ShmConstants.InitialWindowSize;
+        }
+
         if (data.Length <= maxFramePayload)
         {
             // Flush pending Ping/Pong control frames before the message
