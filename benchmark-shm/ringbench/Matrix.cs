@@ -225,6 +225,7 @@ static class MatrixRunner
         // --matrix-resume: adopt whatever a previous run already measured.
         // Cells are keyed exactly as the contract identifies them.
         var done = new HashSet<string>(StringComparer.Ordinal);
+        var blocks = new List<string>();
         if (opt.Resume && File.Exists(opt.OutPath))
         {
             try
@@ -232,6 +233,20 @@ static class MatrixRunner
                 using var doc = JsonDocument.Parse(File.ReadAllText(opt.OutPath));
                 var root = doc.RootElement;
                 string? prevCommit = root.TryGetProperty("commit", out var c) ? c.GetString() : null;
+                // A file is measured on one runtime. If the machine's .NET changed
+                // since (an update mid-run), refuse to append to it.
+                if (root.TryGetProperty("toolchain", out var tc) && tc.GetString() is { } prevToolchain
+                    && prevToolchain != (string?)meta["toolchain"])
+                {
+                    Console.WriteLine($"Refusing to resume: {opt.OutPath} was measured on '{prevToolchain}', " +
+                                      $"this process runs '{meta["toolchain"]}'.");
+                    Environment.Exit(3);
+                }
+                // Keep when the file was started; record when each block started.
+                if (root.TryGetProperty("started_utc", out var su) && su.GetString() is { } firstStart)
+                    meta["started_utc"] = firstStart;
+                if (root.TryGetProperty("blocks_started_utc", out var bs))
+                    blocks.AddRange(bs.EnumerateArray().Select(x => x.GetString()!));
                 if (prevCommit != null && prevCommit != (string?)meta["commit"])
                 {
                     Console.WriteLine($"NOTE: resuming a file measured at {prevCommit[..12]}, " +
@@ -268,6 +283,9 @@ static class MatrixRunner
                 return;
             }
         }
+
+        blocks.Add(DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+        meta["blocks_started_utc"] = blocks;
 
         // Checkpoint after every cell. A full matrix is hours long, and an
         // interruption (OOM reaper, Ctrl-C, reboot) must not discard everything
@@ -354,7 +372,34 @@ static class MatrixRunner
                 BenchEnv? env = null;
                 try
                 {
-                    env = await startEnv(transport, cell).ConfigureAwait(false);
+                    // Starting a cell can fail transiently (a server not ready
+                    // in time while the previous cell's 1000 connections are
+                    // still being torn down). Retry once; if it still fails,
+                    // record the cell and go on rather than end the run.
+                    for (int attempt = 1; env == null; attempt++)
+                    {
+                        try
+                        {
+                            env = await startEnv(transport, cell).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (attempt < 2)
+                        {
+                            Console.WriteLine($"  {cellId}: start failed ({ex.GetType().Name}: {ex.Message}); retrying in 10 s");
+                            ReclaimHeap();
+                            await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"  {cellId}: start FAILED ({ex.GetType().Name}: {ex.Message})");
+                            skipped.Add($"{cellId}: start failed twice: {ex.GetType().Name}: {ex.Message}");
+                            break;
+                        }
+                    }
+                    if (env == null)
+                    {
+                        Checkpoint();
+                        continue;
+                    }
 
                     // Streaming opens its streams ONCE for the whole cell.
                     //

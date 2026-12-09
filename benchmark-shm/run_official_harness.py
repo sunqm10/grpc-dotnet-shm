@@ -234,9 +234,15 @@ def git(*args):
 
 
 def dotnet_version(dotnet):
+    """SDK version and the newest .NET 10 runtime, which the net10.0 apps roll forward to."""
     try:
-        return subprocess.run([dotnet, "--version"], capture_output=True, text=True,
-                              timeout=60).stdout.strip()
+        sdk = subprocess.run([dotnet, "--version"], capture_output=True, text=True,
+                             timeout=60, cwd=REPO_ROOT).stdout.strip()
+        runtimes = subprocess.run([dotnet, "--list-runtimes"], capture_output=True, text=True,
+                                  timeout=60).stdout.splitlines()
+        rt = sorted((l.split()[1] for l in runtimes if l.startswith("Microsoft.NETCore.App 10.")),
+                    key=lambda v: [int(x) for x in v.split(".")])
+        return f".NET SDK {sdk}, runtime Microsoft.NETCore.App {rt[-1] if rt else 'unknown'}"
     except Exception:
         return "unknown"
 
@@ -530,7 +536,7 @@ def main():
         "schema": SCHEMA, "lang": "dotnet",
         "harness": "perf/benchmarkapps (upstream GrpcClient + GrpcAspNetCoreServer)",
         "commit": sha, "dirty": dirty,
-        "toolchain": f".NET SDK {dotnet_version(opt.dotnet)}",
+        "toolchain": dotnet_version(opt.dotnet),
         "os": os_label(), "arch": "amd64" if platform.machine().lower() in ("amd64", "x86_64") else platform.machine().lower(),
         "cpu": cpu_name(), "cores": os.cpu_count(), "threads": os.cpu_count(),
         "arm": opt.arm,
@@ -556,6 +562,11 @@ def main():
     done = set()
     if not opt.no_resume and opt.out.exists():
         prev = json.loads(opt.out.read_text())
+        # One file, one runtime: refuse to append after the machine's .NET changed.
+        if prev.get("toolchain") and prev["toolchain"] != meta["toolchain"]:
+            sys.exit(f"refusing to resume {opt.out}: measured on '{prev['toolchain']}', now '{meta['toolchain']}'")
+        meta["started_utc"] = prev.get("started_utc", meta["started_utc"])
+        meta["blocks_started_utc"] = prev.get("blocks_started_utc", [])
         meta["runs"] = prev.get("runs", [])
         if prev.get("skipped"):
             meta["skipped"] = prev["skipped"]
@@ -569,7 +580,8 @@ def main():
         done = {cell_key(r) for r in meta["runs"]}
         log(f"resuming: {len(done)} cell(s) already measured")
 
-    log(f"official harness  commit={sha[:12]} dirty={dirty} os={meta['os']}")
+    meta.setdefault("blocks_started_utc", []).append(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    log(f"official harness  commit={sha[:12]} dirty={dirty} os={meta['os']} {meta['toolchain']}")
     transports = opt.transports.split(",")
     workloads = opt.workloads.split(",")
     payloads = [int(x) for x in opt.payloads.split(",")]

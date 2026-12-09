@@ -1065,7 +1065,10 @@ static Process StartServerProcess(string transport, int? port = null, string? se
 
     var psi = new ProcessStartInfo
     {
-        FileName = "dotnet",
+        // The same host as this process, so client and server always run on
+        // the same .NET installation and runtime ("dotnet" from PATH may be a
+        // different install).
+        FileName = Environment.ProcessPath ?? "dotnet",
         Arguments = string.Join(" ", argParts),
         UseShellExecute = false,
         RedirectStandardError = true,
