@@ -1,362 +1,336 @@
 # gRFC G3 benchmark results — .NET
 
-Shared memory (SHM) against Unix domain sockets (UDS) for the Performance
-section of gRFC G3, on Windows and Linux, measured with **two independent
-suites**:
+Shared memory (SHM) against Unix domain sockets (UDS), measured to the
+maintainer's requirements:
 
-| Suite | What it is | Directory |
-|---|---|---|
-| **Official** | Upstream `perf/benchmarkapps` (`GrpcClient` + `GrpcAspNetCoreServer`), the standard gRPC .NET perf harness | `official/` |
-| **ringbench** | This repo's own benchmark, `benchmark-shm/ringbench`, in two config arms | `grfc-g3/` |
+1. **Equivalent HTTP settings on both transports** — the *equal* arm raises UDS
+   to the SHM profile's flow-control settings, and every run records what is
+   actually in effect in each direction, read back from the stack.
+2. **Machine CPU during the runs** — busy percent of all logical CPUs over each
+   measurement window, in every run of both suites.
+3. **Scaling to 10, 100 and 1000** — as N concurrent calls on one connection
+   (*multiplexed*) and as N independent clients with a connection each
+   (*clients*).
+4. **Spin** — the spin state is recorded in every file. See [Spin](#spin).
 
-Both run the same contract matrix and emit the same `grfc-g3-bench-v1` schema,
-so they compare cell for cell.
+Two suites run the same matrix: the **official** gRPC .NET perf harness
+(`perf/benchmarkapps`), which is the reference, and **ringbench**
+(`benchmark-shm/ringbench`), which adds client and server CPU per call and
+memory.
 
-**Quote the official harness.** It has two configurations, and SHM's story
-depends on which:
+**Platform status: Windows only.** Linux is the primary target and will be
+measured on bare metal with the same command. Earlier Linux figures came from
+WSL2 and are not Linux results; see [Historical data](#historical-data).
 
-- **Defaults** (any concurrency): both transports at library and framework
-  defaults.
-- **Single-stream mode** (concurrency 1): SHM's opt-in
-  `ShmClientTransportOptions.SingleStreamMode`, which the library documents as
-  safe only when a connection carries one stream at a time.
+## Headline (official harness, equal arm, Windows)
 
-ringbench enables single-stream mode by default, at every concurrency; see
-[Why the suites differ](#why-the-suites-differ).
+SHM speedup over UDS, p50 latency. Higher is better for SHM; below 1.0x SHM is
+slower.
 
-## Files
+**One call in flight per connection** (clients model, SHM single-stream mode):
 
-Every file was measured at commit **`bc4c6a004080ff048cc05a98c49ed927ee09b099`**
-(branch `bench/grfc-g3`, remote `myfork`) with a clean tree, and each platform's
-three files in one contiguous session.
+| clients | 1 B | 1 KiB | 16 KiB | 64 KiB | 256 KiB | 1 MiB | 4 MiB |
+|---|---|---|---|---|---|---|---|
+| unary, 1 | 3.4x | 3.2x | 3.3x | 2.2x | 2.8x | 4.1x | 5.1x |
+| unary, 10 | 1.1x | 1.4x | 2.5x | 2.2x | 2.5x | 3.4x | 2.7x |
+| unary, 100 | 0.7x | 0.8x | 1.0x | 1.7x | · | · | · |
+| unary, 1000 | 1.0x | 0.7x | 1.4x | 0.4x | · | · | · |
+| streaming, 1 | 5.7x | 5.4x | 4.7x | 3.7x | 3.0x | 4.0x | 8.1x |
+| streaming, 10 | 1.9x | 1.9x | 2.9x | 3.1x | 2.9x | 3.8x | 4.1x |
+| streaming, 100 | 0.8x | 1.0x | 1.5x | 2.2x | · | · | · |
+| streaming, 1000 | 0.6x | 0.8x | 1.6x | 0.7x | · | · | · |
 
-| File | Cells | Session (UTC) |
-|---|---|---|
-| `official/windows/results.json` | 84 / 84 | 2026-12-06 17:41 |
-| `official/linux/results.json` | 83 / 84 | 2026-12-07 01:17 |
-| `grfc-g3/windows/tuned/results.json` | 84 / 84 | unary 12-06 12:42; streaming re-measured 12-07 (see below) |
-| `grfc-g3/windows/fair/results.json` | 84 / 84 | 2026-12-06 15:10 |
-| `grfc-g3/linux/tuned/results.json` | 84 / 84 | 2026-12-06 20:12 |
-| `grfc-g3/linux/fair/results.json` | 84 / 84 | 2026-12-06 22:43 |
-| `official-single-stream/windows/results.json` | 28 / 28 (c1) | 2026-12-07, commit `7c1f124f` |
-| `official-single-stream/linux/results.json` | 28 / 28 (c1) | 2026-12-07, commit `7c1f124f` |
+**N calls sharing one connection** (multiplexed model, SHM single-stream off):
 
-The single-stream files were measured at `7c1f124f`, which differs from
-`bc4c6a00` only by the opt-in `--shmSingleStream` flag in the official apps and
-the driver; `src/` is identical.
+| calls | 1 B | 1 KiB | 16 KiB | 64 KiB | 256 KiB | 1 MiB | 4 MiB |
+|---|---|---|---|---|---|---|---|
+| unary, 1 | 1.5x | 1.5x | 1.6x | 1.7x | 2.1x | 2.6x | 1.6x |
+| unary, 10 | 1.1x | 1.2x | 1.1x | 3.7x | 2.0x | 2.6x | 1.4x |
+| unary, 100 | 0.8x | 0.8x | — | 3.1x | · | · | · |
+| unary, 1000 | 0.3x | 0.3x | 1.8x | 3.5x | · | · | · |
+| streaming, 1 | 1.5x | 1.5x | 1.6x | 1.8x | 2.1x | 2.6x | 1.5x |
+| streaming, 10 | 1.1x | 1.1x | 1.5x | 4.6x | 6.0x | 4.3x | 3.1x |
+| streaming, 100 | 1.8x | 1.6x | 7.8x | 4.2x | · | · | · |
 
-Linux is WSL2 on the same host (`os: linux-wsl2`, 8 cores vs 16 on Windows).
+`·` not in the matrix (at 100 and above only payloads up to 64 KiB run);
+`—` no valid repetition (see [Gaps](#gaps)). Multiplexed streaming at 1000
+cannot exist: one connection carries at most 100 streams on both transports.
 
-Plots are not committed; they regenerate from the JSON:
+What this says:
 
-```bash
-python -I benchmark_runner.py --plot-only --results results/official/windows/results.json
-```
+- **Large messages: SHM is faster at every concurrency up to 100**, 1.5-8x,
+  with settings equalised.
+- **Small messages depend on how connections are used.**
+  - One call in flight on few connections: SHM is much faster, 3.2-3.4x unary
+    and 5.4-5.7x streaming at one client (SHM 62 µs vs UDS 209 µs, unary 1 B).
+  - Ten clients: 1.1-1.9x.
+  - **100 and 1000 clients: SHM is at parity or slower** (0.6-1.0x). Each SHM
+    connection costs the client about 6 threads and 30 handles (the server the
+    same again), so 1000 connections mean 6000 threads per process, and both
+    transports saturate the machine (88-97 % busy). UDS needs no threads per
+    connection.
+  - Many calls sharing one connection: about parity at 10, **slower at 100
+    (0.8x) and much slower at 1000 (0.3x, 13.4 ms vs 4.2 ms)**: past the
+    100-stream limit SHM's connection pool queues calls far less efficiently
+    than SocketsHttpHandler.
+- **The equal arm changes little.** Raising UDS's windows moves UDS mainly at
+  64 KiB and above, and by tens of percent (unary 64 KiB c1: UDS 458 µs at
+  defaults, 299 µs equalised). Small-message results are the same in both arms.
+
+## The two arms
+
+| Setting | Direction | SHM (both arms) | UDS equal | UDS default | Equal? |
+|---|---|---|---|---|---|
+| Stream window | client→server | 32 MiB | 32 MiB | 768 KiB | yes |
+| Stream window | server→client | 32 MiB | 32 MiB, fixed | 64 KiB growing to 16 MiB | yes |
+| Connection window | client→server | 2³¹−1 (not enforced) | 2³¹−1 | 1 MiB | yes |
+| Connection window | server→client | 2³¹−1 (not enforced) | **64 MiB** | 64 MiB | **no** |
+| Largest DATA frame | both | 2²⁴−1 (ring ÷ 3 at the 1 MiB ring: 349,525) | **16 KiB** | 16 KiB | **no** |
+| Max concurrent streams | per connection | 100 | 100 | 100 | yes |
+| HPACK dynamic table | both | 0 | 0 | 4096 (responses) | yes |
+| RTT / BDP pings | — | none | none | yes | yes |
+| WINDOW_UPDATE cadence | — | window ÷ 4, plus credit per message | Kestrel ÷ 2, client ÷ 8 | same | **no** |
+
+The two settings that cannot be equalised are fixed in .NET's client:
+SocketsHttpHandler always sends 16 KiB DATA frames and advertises no
+`SETTINGS_MAX_FRAME_SIZE` (so Kestrel may send only 16 KiB too, whatever its own
+`MaxFrameSize`), and its connection receive window is a constant 64 MiB. Raising
+the client's stream window to 32 MiB needs the process-wide maximum raised first
+(`DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_FLOWCONTROL_MAXSTREAMWINDOWSIZE`); the
+setter throws otherwise, so a run where it did not apply would fail rather than
+pass silently. Every run's `http2` field records these values per direction:
+Kestrel's are read back from the server, the client's from the configured
+handler.
 
 ## Matrix
 
-Transports `shm`, `uds`. Workloads `unary` and ping-pong `streaming`. Payloads
-1 B, 1 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB. Concurrency 1, 8, 64, as one
-connection carrying N concurrent calls. 5 s warmup, 30 s measurement, 3
-repetitions, per-metric median. Client and server always in separate OS
-processes; every cell gets a fresh server process. **Each cell's SHM and UDS
-measurements run back to back**, so a ratio's two halves are minutes apart.
+- Transports SHM and UDS. Workloads unary and ping-pong streaming.
+- Payloads 1 B, 1 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB; at 100 and 1000
+  only up to 64 KiB.
+- Concurrency 1, 10, 100, 1000, in two models:
+  - **multiplexed**: one client, one connection, N concurrent calls; SHM
+    single-stream mode off; SHM restricted to one connection so calls beyond 100
+    queue, as on SocketsHttpHandler.
+  - **clients**: N clients in one client process, each with its own channel and
+    connection and one call in flight; SHM single-stream mode on (its valid use).
+    At 100 and 1000 the SHM ring is 1 MiB per direction (at the 64 MiB default,
+    1000 clients would need 128 GiB). Clients connect one at a time before the
+    cell; see transport limitation 3 below.
+- Client and server in separate processes; a fresh server for every cell, and in
+  the official harness a fresh client for every repetition.
+- 5 s warmup, 30 s measurement, 3 repetitions, median.
 
-## Official harness, both transports at defaults, all concurrencies
+## Files and provenance
 
-SHM speedup over UDS, p50 latency.
+All files: commit **`f8db88f2d5cc6ca68d300a25aba79deb23eb9046`**, clean tree,
+**.NET runtime 10.0.16** throughout (SDK 10.0.405, a private install), Windows,
+16 logical CPUs.
 
-**Windows**
+| File | Cells | Session (UTC) |
+|---|---|---|
+| `g3/windows/ringbench/default/results.json` | 167 | 2026-12-09 11:58 – 22:39, arms alternating |
+| `g3/windows/ringbench/equal/results.json` | 167 | same session |
+| `g3/windows/official/default/results.json` | 165 | 2026-12-09 22:39 – 2026-12-10 10:50, arms alternating |
+| `g3/windows/official/equal/results.json` | 167 | same session |
 
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 1.5x | 1.5x | 1.6x | 2.6x | 2.7x | 3.1x | 1.3x |
-| unary | 8 | 1.1x | 1.1x | 1.2x | 3.5x | 2.2x | 2.9x | 1.2x |
-| unary | 64 | 0.9x | 0.9x | 3.0x | 4.1x | 2.0x | 2.4x | 3.6x |
-| streaming | 1 | 1.5x | 1.5x | 1.5x | 1.7x | 2.0x | 3.0x | 1.5x |
-| streaming | 8 | 1.1x | 1.1x | 1.2x | 3.6x | 6.1x | 5.3x | 3.6x |
-| streaming | 64 | 1.2x | 1.1x | 7.0x | 5.8x | 5.1x | 4.2x | 4.8x |
+Later blocks in `blocks_started_utc` (2026-12-10 10:52-12:20) are the
+re-measurements listed below.
 
-Peak throughput: SHM 3113 MB/s, UDS 563 MB/s.
+**The arms alternate.** Each suite runs in blocks of one (model, workload,
+payload) group, about 15 minutes per arm, switching arm every block and flipping
+which arm goes first. Each file lists its blocks in `blocks_started_utc`.
+Small-message SHM latency drifts with the time of day on this machine; a first
+run that measured each arm for hours on its own found identical SHM
+configurations 20-50 % apart in 19 cells, and was discarded (also because a
+Visual Studio update replaced the machine's .NET runtime mid-run). With the arms
+alternating, the same check flags 2 of 83.
 
-**Linux (WSL2)**
+**Re-measured cells** are listed in each file's `remeasured` field:
 
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 1.1x | 1.1x | 1.1x | 2.0x | 2.7x | 3.3x | 2.9x |
-| unary | 8 | 0.9x | 0.9x | 0.8x | 2.5x | 1.3x | 1.8x | 1.8x |
-| unary | 64 | 0.9x | 0.9x | 2.6x | 2.7x | — | 2.2x | 3.1x |
-| streaming | 1 | 0.9x | 0.9x | 1.0x | 1.3x | 2.2x | 3.2x | 3.2x |
-| streaming | 8 | 0.9x | 0.9x | 0.8x | 1.6x | 3.0x | 5.4x | 3.6x |
-| streaming | 64 | 0.9x | 0.6x | 3.4x | 5.1x | 3.7x | 5.2x | 4.9x |
+- Official harness, clients unary 1 KiB and 16 KiB, both arms: between
+  2026-12-10 04:12 and 05:17 UTC everything ran 1.5-3x slow, UDS as well as SHM
+  (the machine was disturbed). Both arms of both groups were re-measured as
+  adjacent blocks.
+- ringbench, three UDS clients-c1000 cells that could not start (see
+  [Gaps](#gaps)), measured afterwards in a fresh process.
 
-Peak throughput: SHM 1826 MB/s, UDS 490 MB/s.
+Same commit and runtime in every case.
 
-## Official harness, SHM single-stream mode, concurrency 1
+## Machine CPU
 
-Same harness, same UDS, with `--shmSingleStream` on both peers. Concurrency 1
-only, the configuration the library documents as safe.
+`system_cpu_percent` is busy percent of all 16 logical CPUs during the
+measurement window, median over repetitions; `system_cpu_busy_cores` the same in
+cores. ringbench also gives `cpu_us_per_op`, client plus server process CPU per
+call.
 
-**Windows**
+Unary 1 B, equal arm, ringbench:
 
-| workload | SHM mode | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | defaults | 1.5x | 1.5x | 1.6x | 2.6x | 2.7x | 3.1x | 1.3x |
-| unary | **single-stream** | **3.5x** | **2.3x** | **3.0x** | **3.2x** | **3.3x** | **4.2x** | **5.3x** |
-| streaming | defaults | 1.5x | 1.5x | 1.5x | 1.7x | 2.0x | 3.0x | 1.5x |
-| streaming | **single-stream** | **5.5x** | **5.5x** | **4.3x** | **3.5x** | **2.9x** | **4.1x** | **7.8x** |
+| model | c | SHM p50 | UDS p50 | SHM CPU/call | UDS CPU/call | machine busy SHM / UDS |
+|---|---|---|---|---|---|---|
+| clients | 1 | 62 µs | 217 µs | 308 µs | 625 µs | 31 % / 22 % |
+| clients | 10 | 126 µs | 194 µs | 242 µs | 288 µs | 97 % / 88 % |
+| clients | 100 | 1516 µs | 1090 µs | 255 µs | 160 µs | 98 % / 91 % |
+| clients | 1000 | 15991 µs | 9306 µs | 255 µs | 141 µs | 99 % / 97 % |
+| multiplexed | 1 | 136 µs | 217 µs | 410 µs | 628 µs | 23 % / 24 % |
+| multiplexed | 100 | 498 µs | 403 µs | 87 µs | 68 µs | 77 % / 98 % |
 
-SHM p50, single-stream: unary 1 B 64 us (UDS 225 us), streaming 1 B 30 us
-(UDS 166 us).
+At one call in flight SHM costs about half the CPU per call of UDS. From 100
+connections up it costs more, and both transports keep the machine near
+saturation from 10 clients on, so latency there reflects CPU cost as much as
+transport.
 
-**Linux (WSL2)**
+## Spin
 
-| workload | SHM mode | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | defaults | 1.1x | 1.1x | 1.1x | 2.0x | 2.7x | 3.3x | 2.9x |
-| unary | **single-stream** | **7.8x** | **7.8x** | **1.5x** | **2.7x** | **3.4x** | **3.9x** | **3.3x** |
-| streaming | defaults | 0.9x | 0.9x | 1.0x | 1.3x | 2.2x | 3.2x | 3.2x |
-| streaming | **single-stream** | **84.8x** | **67.2x** | **11.6x** | **2.4x** | **2.5x** | **3.6x** | **3.7x** |
+- **Windows, recorded in every file:** no spin. The ring's adaptive wait spin is
+  off unless `SHM_WIN_ALLOW_SPIN=1`; the writer loop spins 0 iterations. Both runs
+  refuse to start with any `SHM_*` variable set.
+- **What remains**, no switch: one `Thread.Yield` per writer idle-to-blocked
+  transition on single-stream connections (clients model); .NET's default
+  `ManualResetEventSlim` spin (35) on some waits; and a busy loop in the writer
+  while frames are parked waiting for flow-control credit (rare at a 32 MiB
+  window).
+- **Linux spins by default:** the futex path spins 2,000-10,000 iterations before
+  blocking, with no switch other than `SHM_EVENTFD_WAKE=1` on both peers. The
+  "remove the lock-spinning" experiment is therefore a Linux measurement: futex
+  default against eventfd, to run with the Linux results.
 
-SHM p50, single-stream: unary 1 B 60 us (UDS 466 us), streaming 1 B **4 us**
-(UDS 339 us). The p90 is 31 us: Linux small-message SHM latency is bimodal, so
-check p90 alongside p50.
+## Scaling costs measured along the way
 
-## What this says
-
-- **Large messages: SHM is faster in every configuration.** From 64 KiB up,
-  2–6x at defaults at any concurrency; that is the avoided kernel copy.
-- **Small messages: SHM is much faster when a connection carries one call at
-  a time.** With single-stream mode at concurrency 1 the standard harness
-  measures 3.5–5.5x on Windows and 7.8–85x on Linux. Small messages are not
-  affected by window or frame size; the whole difference is single-stream mode,
-  which removes a per-message copy and thread hop.
-- **Small messages under concurrency: about parity.** At defaults with
-  concurrent calls sharing a connection, 1 B and 1 KiB are 0.9–1.2x on Windows
-  and 0.6–0.9x on Linux. Single-stream mode is not applicable there: the
-  library documents it as safe for one stream per connection, and even where
-  ringbench runs it anyway the gain at concurrency 8 is small (unary 1 B
-  214 us vs 231 us).
-
-So the accurate small-message claim is conditional: a large win for one call
-in flight per connection with single-stream mode, parity for concurrent calls
-sharing a connection.
-
-## ringbench tuned arm — SHM with its opt-in optimisations
-
-ringbench enables two SHM-only features by default: single-stream mode and
-pooled deserialisation. The official harness runs the library defaults, where
-both are off. UDS runs at Kestrel defaults in both.
-
-**Windows**
-
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 3.5x | 3.5x | 3.6x | 4.1x | 7.4x | 9.6x | 10.0x |
-| unary | 8 | 1.2x | 1.2x | 1.6x | 5.9x | 10.5x | 11.8x | 2.3x |
-| unary | 64 | 1.0x | 1.0x | 7.2x | 9.8x | 9.6x | 9.9x | 5.6x |
-| streaming | 1 | 5.5x | 5.6x | 4.8x | 4.1x | 5.9x | 8.6x | 10.3x |
-| streaming | 8 | 2.2x | 1.6x | 2.2x | 6.2x | 12.1x | 9.5x | 5.4x |
-| streaming | 64 | 2.1x | 1.8x | 13.6x | 12.6x | 10.5x | 6.9x | 5.6x |
-
-Peak throughput: SHM 4425 MB/s, UDS 386 MB/s.
-
-**Linux (WSL2)**
-
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 1.7x* | 6.6x | 5.7x | 2.8x | 8.8x | 10.2x | 4.5x |
-| unary | 8 | 1.0x | 1.0x | 1.1x | 2.6x | 5.4x | 8.3x | 3.9x |
-| unary | 64 | 1.0x | 1.0x | 2.9x | 6.4x | 7.4x | 7.9x | 4.0x |
-| streaming | 1 | 81.1x | 68.5x | 25.4x | 6.8x | 4.7x | 7.1x | 4.8x |
-| streaming | 8 | 1.8x | 1.6x | 1.2x | 2.1x | 5.7x | 8.2x | 5.1x |
-| streaming | 64 | 3.6x | 2.0x | 5.5x | 8.2x | 9.3x | 7.1x | 5.9x |
-
-Peak throughput: SHM 3487 MB/s, UDS 496 MB/s.
-
-Read these as *SHM with single-stream mode*, against UDS at defaults. At
-concurrency 1 they agree with the official harness in single-stream mode. At
-concurrency 8 and 64 they are **outside what the library documents as safe**:
-single-stream mode is meant for one stream per connection. The fair-profile
-defect fixed in `a387c7da` occurred only in exactly that combination
-(single-stream mode with concurrent streams), so treat ringbench's c8/c64
-single-stream cells as a stress test of that configuration, not as a
-recommended setup.
-
-\* **Linux small-message SHM latency is bimodal.** Calls land either near
-70 us or near 300 us. For unary 1 KiB c1 the p50 is 73 us but the p90 is
-307 us; for 1 B the slow mode happened to hold the majority and the p50 is
-320 us. So p50 can flip between modes from one cell to the next, and 1.7x vs
-6.6x is that flip, not a real difference between 1 B and 1 KiB. Compare p90
-and mean, which are in each run, before reading anything into one such cell.
-
-**The 69–81x Linux streaming figures are single-stream mode, and they are
-real.** The official harness reproduces them independently at concurrency 1
-(84.8x; SHM 4 us vs UDS 339 us). They are a property of single-stream mode at
-concurrency 1, not of SHM at defaults, where the same cells are 0.9x. An
-earlier version of this report said they should not be presented as a property
-of SHM at all; that was wrong, and came from not having measured the standard
-harness in single-stream mode.
-
-## ringbench fair arm — spec-default flow control on both sides
-
-Both sides pinned to HTTP/2 defaults: 65535 window, 16 KiB max frame.
-
-**Windows**
-
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 3.7x | 3.5x | 2.6x | 2.1x | 3.9x | 6.8x | 3.2x |
-| unary | 8 | 1.6x | 1.7x | 3.9x | 6.6x | 13.6x | 15.6x | 10.4x |
-| unary | 64 | 1.0x | 1.1x | 8.7x | 11.4x | 12.9x | 12.0x | 10.2x |
-| streaming | 1 | 5.7x | 5.5x | 4.9x | 1.9x | 4.5x | 7.0x | 4.1x |
-| streaming | 8 | 2.7x | 2.7x | 4.7x | 6.0x | 13.3x | 14.7x | 11.5x |
-| streaming | 64 | 1.3x | 1.6x | 11.3x | 7.9x | 13.5x | 11.9x | 12.3x |
-
-**Linux (WSL2)**
-
-| workload | c | 1B | 1K | 16K | 64K | 256K | 1M | 4M |
-|---|---|---|---|---|---|---|---|---|
-| unary | 1 | 9.2x | 8.9x | 3.2x | 2.9x | 3.7x | 5.2x | 7.0x |
-| unary | 8 | 1.6x | 1.8x | 2.0x | 5.7x | 11.4x | 15.3x | 13.3x |
-| unary | 64 | 1.7x | 2.0x | 17.1x | 22.2x | 10.2x | 11.7x | 16.7x |
-| streaming | 1 | 83.5x | 64.0x | 1.7x | 1.8x | 4.3x | 6.4x | 8.9x |
-| streaming | 8 | 13.3x | 10.8x | 2.0x | 4.8x | 14.7x | 17.5x | 15.5x |
-| streaming | 64 | 4.3x | 4.9x | 24.4x | 17.4x | 15.9x | 17.0x | 16.9x |
-
-Under a 65535-byte window UDS is throttled hard once concurrency or size
-outgrows it (UDS peak 245 MB/s on Windows, 132 MB/s on Linux), so the large
-speedups here largely measure UDS under tight flow control. The fair arm also
-keeps SHM's single-stream mode on, so its small-message figures carry the same
-caveat as the tuned arm.
-
-## Why the suites differ
-
-ringbench and the official harness first disagreed by 2–4x on SHM's advantage.
-Two causes, one on each side, both measured:
-
-1. **ringbench's UDS baseline was misconfigured (fixed).** Without an explicit
-   override its Kestrel servers used a 128 MiB HTTP/2 window, not a Kestrel
-   default, which doubled small-message UDS latency on Windows (406 us vs
-   209 us after the fix vs 205 us in the official harness).
-2. **ringbench enables single-stream mode.** Toggling it alone in ringbench
-   (Windows, SHM p50, c1) moves unary 1 B from 65 to 136 us and streaming 1 B
-   from 31 to 108 us; the official harness at defaults measures 134 and 108.
-   Pooled deserialisation, which ringbench also enables, makes no measurable
-   difference. With single-stream mode on, the official harness measures 75
-   and 30 us. So the two suites agree once configured alike; ringbench's tuned
-   arm is simply not defaults-vs-defaults.
+- **Connection setup:** an SHM connection takes about 110-130 ms to establish on
+  Windows (1000 sequentially in 111-131 s), UDS about 1.3 ms.
+- **Per-connection resources:** about 6 threads and 30 handles in each process.
+  Tearing 1000 down takes about 10 s; in 3 of 16 cases a 1000-client UDS cell
+  started right after one in the same ringbench process could not complete its
+  dials, which is why those cells were re-measured. Cause not established beyond
+  that.
 
 ## Data quality
 
-- **One commit, one session per platform.** Small-message SHM latency drifted
-  by up to 2x across days on this machine (unary 1 B c1: 95.7 us on 11-20,
-  62 us on 12-06) while UDS moved about 5%, so earlier data mixing days was
-  discarded and everything re-measured. Each file records `started_utc`.
-- **A disturbed segment was caught and re-measured.** In the Windows tuned arm
-  every streaming cell ran while the machine was slowed: UDS 1 B c1 299 us
-  against 168 us in the fair arm and in an independent check, SHM 183 us
-  against 29.7 us. Repetitions agreed with each other, so the runner could not
-  see it. `benchmark-shm/check_consistency.py` detects it by comparing cells
-  that must match across arms; the streaming cells were re-measured and the
-  check is now clean on both platforms. The file's `sessions` field records
-  this.
-- Every repetition of the official harness was checked for failed calls inside
-  its measurement window and rejected if it had any.
+`benchmark-shm/check_consistency.py` compares pairs that must agree: SHM in every
+cell across the arms (identical configuration), UDS 1 B and 1 KiB at
+concurrency 1 across the arms, and UDS multiplexed against clients at
+concurrency 1 within each arm.
+
+| Suite | SHM across arms | UDS small, across arms | UDS mux vs clients |
+|---|---|---|---|
+| official | 2 of 83 flagged (1.28x, 1.21x) | 0 of 8 | 0 of 28 |
+| ringbench | 2 of 83 flagged | 0 of 8 | 2 of 28 |
+
+Explained:
+
+- **SHM unary 4 MiB c10 multiplexed is unstable in ringbench.** It measured
+  56.6 ms in one arm and 22.7 ms in the other; in ten fresh processes afterwards
+  it measured 25-28 ms every time. The official harness measures 49-57 ms
+  consistently with its own application stack. Do not draw conclusions from
+  this cell.
+- **ringbench UDS 4 MiB c1, clients vs multiplexed** (19-21 vs 15 ms): ringbench
+  measures UDS in the same client process right after the SHM cell, and this cell
+  carries that over. The official harness, which uses a fresh client per
+  repetition, shows 15.8 vs 15.3 ms. Use the official value.
+- **Multiplexed c1000, SHM:** official 13.4 ms, ringbench 147 ms. Both are far
+  behind UDS (4.2-4.8 ms); the size of the gap is suite-dependent. Use the
+  official value.
 
 ## Gaps
 
-| Missing / short | Cause |
-|---|---|
-| `official/linux` `uds/unary/256KiB/c64` (no data) | UDS side timed out |
-| `grfc-g3/windows/fair` `uds/unary/256KiB/c8` (1 of 3 reps) | UDS side timed out |
-| `grfc-g3/linux/tuned` `uds/unary/256KiB/c8` (2 of 3 reps) | UDS side timed out |
-| `grfc-g3/linux/fair` `shm/unary/64KiB/c8` (2 of 3), `shm/unary/4MiB/c8` (1 of 3) | **SHM stall, open** — see below |
+Every failure is recorded verbatim in the file's `skipped` field. They are of
+four kinds:
 
-Each is recorded verbatim in the file's `skipped` array. A UDS unary 256 KiB
-stall has now occurred in both suites on both platforms; SHM never failed there.
+| Kind | Where | Cause |
+|---|---|---|
+| `max concurrent streams exceeded` | SHM, multiplexed, c100 and some c1000 | **Transport defect** (limitation 4): official unary 16 KiB c100 has no valid repetition in either arm |
+| Timeout | UDS, unary 64 KiB-4 MiB, a few repetitions | **Kestrel**: the handler runs, the response is never sent (below) |
+| Start failure | three ringbench UDS clients-c1000 cells | after an SHM 1000-client cell in the same process; re-measured |
+| Not in matrix / not runnable | by design | high-concurrency payload rule; multiplexed streaming at 1000 |
 
-## Transport defects
+### The UDS stall is Kestrel's
 
-Found while benchmarking; full root-cause detail is in the commit messages.
+Unary 64 KiB-4 MiB over UDS occasionally never completes, in both suites, on
+both platforms seen so far; TCP loopback through the identical stack never did
+(0 of 40 against 3 of 28). Traced with HTTP/2 frame logging on both sides plus
+call counters: for the stuck call the client sent the whole request (HEADERS,
+16 DATA frames, END_STREAM), Kestrel logged receiving all of it, the gRPC handler
+ran and returned, and **Kestrel never sent a single frame of the response** —
+while answering every other stream on the connection normally. It is not the
+harness and not the client. ringbench keeps the trace as an opt-in
+(`RINGBENCH_H2DIAG_DIR=<dir>`).
 
-**Fixed (`a387c7da`) — tail of a large message lost.** Under the fair profile,
-unary 64 KiB and up at concurrency 8 and 64 failed every time ("Failed to
-deserialize response message." or a hang). Wire tracing on both peers showed
-the client getting three 16 KiB DATA frames then TRAILERS, and the server never
-writing the rest. A server-side unary response is fire-and-forget; another
-stream's inline writer was doing a *blocking* write of it, stalled on its send
-window, the stream was disposed meanwhile, the write threw — silently, on the
-ExecuteInline path — and the tail was gone. It now writes what the window
-allows and parks the rest, as the writer loop already did. On Windows the eight
-affected cells now pass every repetition.
+## Transport defects and limitations
 
-**Fixed — over-sized flow-control reservation.** A message reserved against
-the send window in one call; with `SHM_INITIAL_WINDOW` below the message size
-that could never be granted, a silent hang on the first RPC. Writers now chunk
-to the window. `ENVIRONMENT_VARIABLES.md` still claims no such deadlock exists
-and should be corrected.
+Fixed in this round, on `fix/shm-flow-control` (based on PR #22's head):
 
-**Fixed — per-send-site routing.** Eight send sites each re-read
-`ActiveStreamCount`, so a stream's terminator could overtake its own message.
-The decision is now latched once per stream, as the receive side already did.
+- **Writer shutdown raced inline writers** over the table of parked frames: an
+  exception, a corrupted table, or a parked caller blocked forever.
+- The **tail of a large message could be lost** (fair profile, concurrency 8+).
+- A **reservation larger than the window hung** the first call.
+- **Per-send-site routing** could let a stream's terminator overtake its message.
 
-**Open — rare fair-profile SHM stall on Linux.** After the fix, the Linux fair
-arm still timed out on 2 of 23 attempted repetitions of the large-unary cells
-(unary 64 KiB–4 MiB at concurrency 8 and 64; none of 24 on Windows). The fix closed the deterministic failure; something rarer
-remains on Linux, likely a different interleaving under futex wake-ups. Not yet
-investigated.
+Open — reported, not changed:
 
-**Open — small window without a frame cap.** With `SHM_INITIAL_WINDOW=65535`
-and no `SHM_FAIR_MAX_FRAME`, unary at concurrency 8 fails with "Unavailable:
-Error starting gRPC call". Concurrency 1 and streaming work. Neither benchmark
-arm uses this configuration, but a production user lowering the window would.
-
-`Grpc.Net.SharedMemory.Tests`: 593 / 593 pass. The suite has no end-to-end test
-of the fair profile under concurrency; one would have caught the fixed defect.
+1. **Server close does not fail in-flight calls:** the client marks the
+   connection closed but never completes its streams; calls wait for their
+   deadline, or forever. Reproduced at default settings.
+2. **A small window without a frame cap hangs** concurrent large unary calls
+   (test and benchmark knobs only; the profile fixes these values).
+3. **Concurrent connection establishment is unsafe:** the control segment is one
+   single-producer ring pair shared by every dialer, so separate clients dialing
+   at once corrupt it or consume each other's ACCEPT. Both harnesses connect
+   clients one at a time to avoid it.
+4. **The stream limit is not enforced cleanly:** at exactly 100 concurrent calls
+   on one connection the client opens a stream before the server has released a
+   finished one, and the call fails with `Unavailable`. There is no
+   `REFUSED_STREAM` in the .NET server.
+5. **Queueing beyond 100 calls on one connection is slow** (see headline).
+6. **Per-connection cost:** about 6 threads per connection per process.
+7. **Spin:** the Linux futex spin has no switch; the writer busy-waits while
+   frames are parked for flow-control credit.
 
 ## Changes to the official harness
 
-`perf/benchmarkapps` is no longer byte-identical to upstream, which the gRFC
-should state:
+`perf/benchmarkapps` differs from upstream by opt-in flags only; without them
+the behaviour is upstream's. `GrpcClient` targets net10.0 (the SHM library is
+net10.0-only).
 
-- `GrpcClient` moved from net9.0 to **net10.0** — the SHM library is
-  net10.0-only.
-- `GrpcClient --shmSegmentName` returns `ShmControlHandler` directly. It is a
-  terminal `HttpMessageHandler` and never produces a stream, so unlike UDS it
-  cannot be a `SocketsHttpHandler.ConnectCallback`.
-- `GrpcAspNetCoreServer --shmSegmentName` runs the standalone `ShmGrpcServer`
-  and maps the five `benchmark_service.proto` methods by hand. **The SHM server
-  does not go through ASP.NET Core while the UDS server does**, so the official
-  comparison includes that server-stack difference as well as the transport.
-- `--shmSingleStream` on both apps, opt-in: sets
-  `ShmClientTransportOptions.SingleStreamMode` on the client and
-  `singleStreamMode` on `ShmGrpcServer`. Both peers must enable it.
-- `--maxMessageSize` on both apps, opt-in. gRPC's default limit is exactly
-  4 MiB, and a 4 MiB payload plus envelope is 15 bytes over, so every 4 MiB call
-  failed instantly. The driver passes 512 MiB, as ringbench does.
+- `GrpcClient`: `--shmSegmentName`, `--shmSingleStream` (refused with more than
+  one stream per connection), `--shmRingBytes`, `--shmMaxConnections`,
+  `--maxMessageSize`, `--h2StreamWindow`, `--preconnect`.
+- `GrpcAspNetCoreServer`: `--shmSegmentName`, `--shmSingleStream`,
+  `--shmRingBytes`, `--maxMessageSize`, `--h2StreamWindow`,
+  `--h2ConnectionWindow`, `--h2MaxFrameSize`, `--h2MaxStreams`,
+  `--h2HeaderTableSize`. It logs the Kestrel HTTP/2 limits in effect.
+- The SHM server path runs the standalone `ShmGrpcServer` and does not go through
+  ASP.NET Core; the UDS path does.
+- The official harness measures no process CPU or memory (`null`); machine CPU
+  is sampled by the driver.
 
-The driver `benchmark-shm/run_official_harness.py` replaces crank and parses
-`GrpcClient --latency` output verbatim. QpsWorker was not used: it needs
-grpc/grpc's C++ `qps_json_driver` and does not support UDS. The official
-harness does not measure CPU or memory, so those fields are null.
+## Historical data
 
-## Reproducing on this machine
+Kept in place, not to be quoted as current results:
 
-`nuget.org` is disabled in the NuGet configuration — and gets re-disabled
-periodically, apparently by policy — and modern .NET cannot complete a TLS
-handshake with it on this host, although Windows PowerShell 5.1 can. Restore
-uses a local folder feed populated through PowerShell 5.1:
+- `grfc-g3/{windows,linux}/{tuned,fair}/`, `official/{windows,linux}/`,
+  `official-single-stream/{windows,linux}/` — the previous round. Its ringbench
+  arms ran SHM single-stream mode with several calls on one connection, which is
+  not a valid configuration; its `max_frame_bytes` reported 22,369,621, above
+  the HTTP/2 limit, a harness reporting error (the transport never sends more
+  than 2²⁴−1). The single-stream (c1) results are superseded by the clients
+  model at c1.
+- **All `linux` directories are WSL2** (`os: linux-wsl2`), not Linux. Linux
+  results are pending a bare-metal run.
 
-```bash
-dotnet restore <project> --configfile <config-with-local-feed> -p:NuGetAudit=false
-```
+## Reproducing
 
-With that, full restore, build and `dotnet test` all work. On Linux (WSL) only
-`-p:NuGetAudit=false` is needed.
-
-After any new run, check it before trusting it:
+The same command on Windows (Git Bash) and Linux, from a clean tree:
 
 ```bash
-python -I check_consistency.py results/grfc-g3/<os>/tuned/results.json results/grfc-g3/<os>/fair/results.json
+bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>]
 ```
+
+It builds at HEAD (and refuses stale binaries), refuses any `SHM_*` variable,
+alternates the arms, resumes an interrupted run, stops if the installed .NET
+runtimes change, and ends with the consistency check. Results go to
+`benchmark-shm/out/g3/<os>/`; about 24 hours on this machine.
+
+On this Windows machine nuget.org is disabled by policy and modern .NET cannot
+complete a TLS handshake with it; restore uses a local package folder fed via
+Windows PowerShell 5.1. A Visual Studio update also removed the machine's .NET
+10 SDK mid-run, so the run uses a private SDK in the user profile.

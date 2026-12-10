@@ -12,11 +12,12 @@ reported as a supplementary series only.
 
 | Path | Status | What it is |
 |---|---|---|
-| `ringbench/` | **live** | The benchmark suite. `RingBench.cs` (legacy sweep) + `Matrix.cs` (gRFC G3 contract sweep). |
+| `ringbench/` | **live** | The benchmark suite: `Matrix.cs` (gRFC G3 matrix), `Http2Parity.cs` (arms), `SystemCpu.cs`, `H2Diag.cs` (diagnostics), `RingBench.cs` (hosting + legacy sweep). |
 | `benchmark_runner.py` | **live** | Drives the matrix run and generates all plots. |
 | `compare_results.py`, `analyze_speedup.py`, `compare_runs.py` | **live** | Post-hoc analysis over `results.json`. |
 | `run_official_harness.py` | **live** | Drives the upstream gRPC perf harness (`../perf/benchmarkapps`) over SHM and UDS, in place of crank. |
-| `check_consistency.py` | **live** | Flags cells measured while the machine was disturbed. Run it on every new tuned/fair pair. |
+| `run_g3_matrix.sh` | **live** | Runs the full matrix, both suites and arms. Use this. |
+| `check_consistency.py` | **live** | Flags cells measured while the machine was disturbed. Run on every default/equal pair (the script does). |
 | `merge_results.py` | **live** | Folds a re-measured subset into a results file, stamping `measured_at_commit`. |
 | `results/` | **live, committed** | The gRFC G3 results and their report, `results/README.md`. Start there. |
 | `out/` | **live, git-ignored** | Scratch output and plots from local runs. |
@@ -33,71 +34,87 @@ only SHM path with test and benchmark coverage.
 `src/Grpc.AspNetCore.Server.SharedMemory` is **not** used here and currently
 does not compile.
 
-## Two ways to run
+## Running the matrix
 
-### 1. gRFC G3 contract matrix (use this for gRFC numbers)
-
-Time-based, with latency percentiles, concurrency as a first-class axis, and a
-cross-language JSON schema shared with the grpc-go side.
+**Use the script.** It runs both suites over both arms on this machine, the same
+command on Windows (Git Bash) and Linux:
 
 ```bash
-dotnet run --project ringbench/RingBench.csproj -c Release -- \
-  --matrix \
-  --matrix-transports shm,uds \
-  --matrix-workloads unary,streaming \
-  --matrix-payloads 1,1024,16384,65536,262144,1048576,4194304 \
-  --matrix-concurrency 1,8,64 \
-  --matrix-warmup-s 5 --matrix-duration-s 30 --matrix-reps 3 \
-  --matrix-out out/grfc-g3/windows/tuned/results.json
+bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>] [--os-label <name>]
 ```
 
-Add `--fair` for the fair arm (see *Config arms* below). Every cell is run
-`--matrix-reps` times and the **median** of each metric is reported.
+It builds at HEAD and checks the binaries are fresh, refuses a dirty tree or any
+`SHM_*` variable, alternates the two arms block by block (one model, workload
+and payload group per block, the order flipping every block), resumes an
+interrupted run, stops if the installed .NET runtimes change, and ends with the
+consistency check. Output: `out/g3/<os>/{ringbench,official}/{default,equal}/`.
+About 24 hours on a 16-thread Windows machine.
+
+### Arms
+
+| | `default` | `equal` |
+|---|---|---|
+| SHM | library defaults (profile: 32 MiB stream window, frames up to 2^24-1) | same |
+| UDS server (Kestrel) | defaults | 32 MiB stream / 2^31-1 connection window, MaxFrameSize 2^24-1, 100 streams, HPACK table 0 |
+| UDS client (SocketsHttpHandler) | defaults (64 KiB window growing to 16 MiB) | 32 MiB stream window, dynamic sizing off |
+
+What cannot be made equal (UDS frames are always 16 KiB; the client's
+connection window is fixed at 64 MiB) is recorded per run in `http2`. See
+`ringbench/Http2Parity.cs` and `results/README.md`.
+
+### Concurrency models
+
+- `multiplexed`: one client, one connection, N concurrent calls; SHM
+  single-stream mode off; SHM limited to one connection.
+- `clients`: N clients in one process, each with its own connection and one
+  call; SHM single-stream mode on; clients connect one at a time before the cell.
+
+Concurrency 1, 10, 100, 1000; at 100 and above only payloads up to 64 KiB, and
+the clients model uses a 1 MiB SHM ring. Single-stream mode with several calls
+on one connection is refused by both suites.
+
+### ringbench directly
+
+```bash
+dotnet ringbench/bin/Release/net10.0/RingBench.dll --matrix --matrix-arm equal \
+  --matrix-out out/x/results.json [--matrix-models clients] [--matrix-workloads unary] \
+  [--matrix-payloads 1,1024] [--matrix-concurrency 1,10] [--matrix-resume]
+```
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--matrix` | Run the contract sweep instead of the legacy sweep | off |
-| `--matrix-transports` | `shm`, `uds`, `tcp` (comma-separated) | `shm,uds` |
+| `--matrix-arm` | `default` or `equal` (required) | — |
+| `--matrix-models` | `multiplexed`, `clients` | both |
+| `--matrix-transports` | `shm`, `uds` | both |
 | `--matrix-workloads` | `unary`, `streaming` | both |
-| `--matrix-payloads` | Payload sizes in bytes | 1 B … 4 MiB |
-| `--matrix-concurrency` | In-flight calls (unary) / concurrent streams (streaming) | `1,8,64` |
-| `--matrix-warmup-s` | Warmup seconds per cell, not recorded | 5 |
-| `--matrix-duration-s` | Measured seconds per cell | 30 |
-| `--matrix-reps` | Repetitions per cell | 3 |
-| `--matrix-out` | Path of the `results.json` to write | `results.json` |
-| `--matrix-commit` | Override the recorded commit SHA | from `git` |
-| `--matrix-resume` | Keep cells already in the output file; measure only the rest | off |
-| `--no-single-stream` | Turn off SHM single-stream mode (on by default in ringbench) | on |
+| `--matrix-payloads` | bytes | 1 B … 4 MiB |
+| `--matrix-concurrency` | | `1,10,100,1000` |
+| `--matrix-clients-ring-bytes` | SHM ring for the clients model at high concurrency | 1 MiB |
+| `--matrix-warmup-s` / `-duration-s` / `-reps` | | 5 / 30 / 3 |
+| `--matrix-resume` | keep measured cells; refuses a file from another runtime | off |
 
-Each cell runs in a **fresh client/server process pair** (long-lived processes
-accumulate dead Large Object Heap buffers under Server GC and were OOM-killed),
-and each cell's transports run **back to back** so the two halves of a ratio are
-minutes apart. The file records `started_utc`. Results are written after every
-cell, so an interrupted run loses nothing; resume it with `--matrix-resume`.
+Each cell gets a fresh server process; within a cell the SHM and UDS runs are
+back to back. A stalled repetition is abandoned after `3 x (warmup + duration) +
+120 s`; a cell that cannot start is retried once. Every failure goes to
+`skipped`. `RINGBENCH_H2DIAG_DIR=<dir>` writes an HTTP/2 frame trail and call
+counters for both processes (diagnostics only).
 
-A cell that stalls is abandoned after `3 x (warmup + duration) + 120 s` and the
-failure is recorded in the `skipped` array rather than killing the run.
-
-### 2. Official gRPC perf harness
-
-The upstream `perf/benchmarkapps` apps, driven over SHM and UDS with the same
-contract matrix and output schema. This is the defaults-vs-defaults comparison.
+### Official harness directly
 
 ```bash
-python -I run_official_harness.py --out results/official/<os>/results.json
-python -I run_official_harness.py --out <path> --shm-single-stream --concurrency 1
+python -I run_official_harness.py --arm equal --out <path> [--models clients] \
+  [--workloads unary] [--payloads 1] [--concurrency 1,10] [--dotnet <path>]
 ```
 
-`--shm-single-stream` turns on SHM single-stream mode on both peers; the
-library documents it as safe only at concurrency 1. The driver parses
-`GrpcClient --latency` output verbatim and rejects any repetition with a failed
-call inside the measurement window. It needs both apps built in Release first.
+Multiplexed is `GrpcClient -c 1 --streams N`, clients is `-c N --streams 1
+--preconnect`. A fresh client runs per repetition; any failed call inside the
+measurement window rejects the repetition. Machine CPU is sampled from the
+client's "Finished warming up." line to the end of the duration.
 
-### 3. Legacy sweep
+### Legacy sweep
 
-The original iteration-count sweep (`unary` / `streaming` / `--concurrent`).
-Still useful for quick A/B work on a single transport; it has **no percentiles
-and no time-based budget**, so it is not what gRFC numbers should come from.
+The original iteration-count sweep (`unary` / `streaming` / `--concurrent`),
+for quick A/B work. No percentiles, no time budget: not for gRFC numbers.
 
 ```bash
 dotnet run --project ringbench/RingBench.csproj -c Release -- --only shm --sizes 65536
@@ -105,72 +122,41 @@ dotnet run --project ringbench/RingBench.csproj -c Release -- --only shm --sizes
 
 ## Output schema (`grfc-g3-bench-v1`)
 
+The contract fields are unchanged:
+
 ```json
-{"schema":"grfc-g3-bench-v1","lang":"dotnet",
- "commit":"<40-hex>","dirty":false,
- "toolchain":"...","os":"windows|linux|linux-wsl2","arch":"amd64",
- "cpu":"...","cores":16,"threads":16,
- "arm":"fair|tuned","process_model":"separate",
- "runs":[{"workload":"unary","transport":"shm","payload_bytes":1024,"concurrency":8,
+{"schema":"grfc-g3-bench-v1","lang":"dotnet","commit":"<40-hex>","dirty":false,
+ "toolchain":"...","os":"windows|linux|linux-wsl2","arch":"amd64","cpu":"...",
+ "cores":16,"threads":16,"arm":"default|equal","process_model":"separate",
+ "runs":[{"workload":"unary","transport":"shm","payload_bytes":1024,"concurrency":10,
           "warmup_s":5,"duration_s":30,"repetitions":3,
           "latency_us":{"p50":0,"p90":0,"p99":0,"mean":0},
           "throughput_mb_per_s":0,"throughput_counts_both_directions":false,
           "cpu_us_per_op":0,"rss_peak_mb":0,
-          "ring_bytes":67108864,"stream_window_bytes":65535,"max_frame_bytes":16384}]}
+          "ring_bytes":67108864,"stream_window_bytes":33554432,"max_frame_bytes":16777215}]}
 ```
 
-Notes on fields that are easy to misread:
+Added per run: `arm`, `concurrency_model`, `connections`, `shm_single_stream`,
+`system_cpu_percent` (busy % of all logical CPUs over the measurement window),
+`system_cpu_busy_cores`, and `http2`: stream window, connection window and
+largest DATA frame for each direction, read back from the stack.
+`stream_window_bytes` and `max_frame_bytes` are the client-to-server values.
+Added per file: `spin`, `concurrency_models`, `blocks_started_utc`,
+`remeasured`, `skipped`, `complete`.
 
-- **`throughput_mb_per_s` counts one direction**: `payload_bytes x ops / elapsed`.
-  `throughput_counts_both_directions` is emitted as `false` to say so. The legacy
-  sweep instead doubles the byte count (request + response); the two numbers
-  differ by 2x by construction.
-- **`cpu_us_per_op`** is client CPU **plus** server-process CPU, divided by ops.
-- **`rss_peak_mb`** is the peak of (client RSS + server RSS) sampled at 250 ms
-  during the measured phase. It is deliberately *not* `PeakWorkingSet64`, which
-  is a process-lifetime peak and would leak the largest earlier cell into every
-  later one.
-- **`ring_bytes` / `stream_window_bytes` / `max_frame_bytes`** record the
-  flow-control shape actually in effect, so a fair-arm cell can be told from a
-  tuned-arm one without reverse-engineering the flags. `ring_bytes` is `null`
-  for UDS/TCP, which have no ring.
-- **`os`** reports `linux-wsl2` rather than `linux` when `/proc/version` shows
-  WSL. WSL2 is not bare metal and must not be silently compared against a native
-  Linux box.
-
-## Config arms
-
-Both arms are reported, because neither alone is honest on its own.
-
-| | `tuned` (default) | `fair` (`--fair`) |
-|---|---|---|
-| SHM initial window | 32 MiB | 65535 B |
-| SHM max frame payload | ring-bound (~21 MiB) | 16384 B |
-| UDS/TCP initial window | Kestrel default | 65535 B |
-| Pooled deserialization | on | off |
-| SHM single-stream mode | **on** | **on** |
-
-`fair` pins both sides to the HTTP/2 spec defaults (RFC 7540 §6.9.2) so the
-comparison reflects wire and wake-up cost rather than SHM-only buffer tuning.
-UDS/TCP frame size stays at the 16 KiB spec default in both arms because
-grpc-dotnet exposes no knob for `SETTINGS_MAX_FRAME_SIZE`.
-
-**Neither arm is "each side at its defaults".** Both run SHM in single-stream
-mode, which is off by default in the library and documented as safe only for
-one stream per connection; ringbench runs it at concurrency 8 and 64 too. For a
-defaults-vs-defaults comparison use the official harness. Single-stream mode is
-also what makes SHM's small messages fast: turning it off alone moves Windows
-unary 1 B c1 from 65 to 136 us.
-
-UDS used to run with a 128 MiB Kestrel window in the tuned arm. That is not a
-Kestrel default, and on Windows it doubled small-message UDS latency; it was
-removed in `f6730112`.
+- **`throughput_mb_per_s` counts one direction.**
+- **`cpu_us_per_op`** is client plus server process CPU per call (ringbench
+  only; `null` in the official harness).
+- **`rss_peak_mb`** is the peak client+server RSS sampled every 250 ms during
+  the measured phase (ringbench only).
+- **`os`** is `linux-wsl2` under WSL. WSL2 is not Linux and must not be compared
+  with a native Linux machine.
 
 ## Plots and analysis
 
 ```bash
-python -I benchmark_runner.py --plot-only --results out/grfc-g3/windows/tuned/results.json
-python -I analyze_speedup.py out/grfc-g3/windows/tuned/results.json
+python -I benchmark_runner.py --plot-only --results results/g3/windows/official/equal/results.json
+python -I analyze_speedup.py results/g3/windows/official/equal/results.json
 python -I compare_results.py OLD.json NEW.json
 python -I compare_runs.py A.json B.json C.json
 ```
@@ -200,14 +186,17 @@ need to clean up manually:
 ls /dev/shm | grep bench_shm_     # Linux
 ```
 
-On Windows, segments are backed by the pagefile and disappear when the last
-handle closes, so a leak only survives as long as a stuck process does.
+On Windows segments are **files in `%TEMP%`** (`grpc_shm_<name>*`), one per
+connection plus the control segment, and they stay after the processes exit
+unless removed. A 1000-client cell creates 1000 of them. Both suites now remove
+them, retrying while a file is still mapped; check with
+`Get-ChildItem $env:TEMP -Filter 'grpc_shm_*'`.
 
 ## Before trusting a run
 
 - **Check it for disturbance.** On a shared development machine a whole
   segment of a run can be slowed while its repetitions still agree with each
-  other. `python -I check_consistency.py <tuned.json> <fair.json>` compares
+  other. `python -I check_consistency.py <default.json> <equal.json>` compares
   cells that must match across the arms and flags the rest.
 - **Do not mix measurement days in one comparison.** Small-message SHM latency
   drifted by up to 2x across days on the same machine while UDS barely moved.
@@ -217,24 +206,20 @@ handle closes, so a leak only survives as long as a stuck process does.
 
 ## Known issues
 
-See `results/README.md` for the full list with evidence. In short:
+The full list, with evidence, is in `results/README.md` (Transport defects,
+Gaps). In short:
 
-- **Rare SHM stall on Linux, fair profile.** 2 of 23 repetitions of large unary
-  at concurrency 8/64 timed out after the `a387c7da` fix; none of 24 on
-  Windows. Not yet investigated.
-- **Small window without a frame cap.** `SHM_INITIAL_WINDOW=65535` without
-  `SHM_FAIR_MAX_FRAME` makes unary at concurrency 8 fail with "Unavailable:
-  Error starting gRPC call". Not used by either arm.
-- **UDS unary 256 KiB timeouts** recur in both suites on both platforms. SHM
-  never failed in those cells.
-- **`ENVIRONMENT_VARIABLES.md` is wrong** where it says no flow-control mismatch
-  can deadlock; one could, until the chunk-to-window fix.
-- **1000 concurrent streams abort on Linux** (`EXIT 134`). Not reproduced on the
-  current branch, and the original failure was on an abandoned experimental
-  commit. The contract matrix tops out at concurrency 64, which stays under the
-  100-stream-per-connection limit and therefore never exercises the
-  connection-pool expansion and segment-unmap path the abort is believed to
-  involve. Investigate before raising concurrency past 100.
+- SHM calls fail with `max concurrent streams exceeded` at exactly 100 calls on
+  one connection; there is no REFUSED_STREAM.
+- Concurrent connection establishment from separate clients is unsafe (one SPSC
+  control ring); both suites connect clients one at a time.
+- Server close does not fail the client's in-flight calls.
+- A small window without a frame cap hangs concurrent large unary calls.
+- UDS unary 64 KiB-4 MiB occasionally stalls: Kestrel runs the handler and never
+  sends the response.
+- About 6 threads per SHM connection per process; after tearing down 1000 of
+  them, a 1000-client UDS cell in the same process sometimes cannot start.
+- The Linux futex wait spins with no switch.
 - `src/Grpc.AspNetCore.Server.SharedMemory` does not compile
   (`ShmConnectionListenerAdapter.cs` calls `ControlWire.EncodeConnectResponse`
   with one argument; the declaration takes two). The benchmarks do not use it.
