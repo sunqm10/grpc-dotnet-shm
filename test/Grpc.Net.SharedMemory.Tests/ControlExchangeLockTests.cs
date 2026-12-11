@@ -112,6 +112,31 @@ public class ControlExchangeLockTests
         Assert.Throws<IOException>(() => Segment.CreateControlSegment(endpoint.Name).Dispose());
     }
 
+    /// <summary>
+    /// Tearing down many connections must not starve the ThreadPool. Each
+    /// connection's dispose joins its receive-stripe threads; those used to
+    /// be woken only through a ThreadPool hop, so the disposing pool threads
+    /// waited on stripe threads that needed a pool thread to wake: with 32
+    /// connections the pool sat on 90+ queued items for seconds.
+    /// </summary>
+    [Test]
+    [CancelAfter(120_000)]
+    public async Task DisposingManyConnections_DoesNotStarveTheThreadPool()
+    {
+        // Two rounds: the starvation did not hit every teardown.
+        for (var round = 0; round < 2; round++)
+        {
+            var endpoint = await FlowControlProfileScenarios.StartServerAsync(singleStream: false);
+            await FlowControlProfileScenarios.DialConcurrentlyAsync(endpoint.Name, clients: 32);
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await endpoint.DisposeAsync();
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(3)),
+                $"Disposing a server with 32 connections took {watch.Elapsed.TotalSeconds:F1} s (round {round + 1}); " +
+                "connection teardown is starving the ThreadPool.");
+        }
+    }
+
     private static string ControlSegmentPath(string baseName)
     {
         var dir = OperatingSystem.IsLinux() && Directory.Exists("/dev/shm") ? "/dev/shm" : Path.GetTempPath();
