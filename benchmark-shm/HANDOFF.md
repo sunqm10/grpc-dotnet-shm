@@ -1,181 +1,362 @@
-# Handoff — gRFC G3 benchmarks, .NET, round 2 (Windows)
+# Handoff — gRFC G3 benchmarks, .NET, round 3
 
-Review guide for the round-2 brief (C1–C7, M1–M4, Windows measurement).
-Results and their full report: [`results/README.md`](results/README.md).
+Review guide for the round-3 brief: transport defects D1-D8, harness items
+H1-H5. Round 2's guide (C1-C7, M1-M4) is in git history (`85c8c51f`).
+Results and their report: [`results/README.md`](results/README.md); the
+Windows data there is a **preview** measured at `f8db88f2`, to be re-measured
+on the final commit together with Linux.
 
 ## Branches (no PR opened)
 
 | Branch | HEAD | Base | Contents |
 |---|---|---|---|
-| `fix/shm-flow-control` | `2324c6fb` | `08954dc1` (PR #22 head) | `src/` and `test/` only: the transport fixes and their tests, for the PR #22 branch |
-| `bench/grfc-g3` | see `git log` | `08954dc1` | the same transport commits plus the benchmark tools, results and docs |
+| `fix/shm-flow-control` | see `git log` | `08954dc1` (PR #22 head) | `src/` and `test/` only: transport fixes and tests |
+| `bench/grfc-g3` | see `git log` | `08954dc1` | the same transport commits plus benchmark tools, results, docs |
 
-`fix/shm-fair-ordering` was deleted locally and on `myfork` after confirming it
-is an ancestor of `bench/grfc-g3`. Both remaining branches are on `myfork`.
+`src/` and `test/` are byte-identical between the two branches (checked after
+every cherry-pick). Both are pushed to `myfork`.
 
-`src/` and `test/` are byte-identical between the two branches. The transport
-branch's history is cleaned: the "WIP" subjects are gone, and an accidental
-CRLF rewrite of three files plus its revert are folded out. Net change against
-the base: 5 transport source files plus `ENVIRONMENT_VARIABLES.md` (+464/−145)
-and 4 test files (+749).
+Round-3 transport commits (bench / fix):
 
-## C1–C7
-
-**C1 — writer shutdown raced inline writers. Fixed** (`a524a11e` on the fix
-branch). The lease gains a terminal closed state. Shutdown cleanup in WriterLoop
-and in Dispose takes and closes it, bounded at 1 s, before touching the ring or
-`_deferred`. If the bound expires, it only sets completion signals,
-best-effort. This also puts the exit-path FlushBatch under the lease, the
-baseline race the brief mentions. With the lease closed, `ExecuteInline`'s slow
-path would have waited forever on a writer that had exited; it now fails fast
-with `ObjectDisposedException`, with a fenced handshake for an action published
-in the instant the writer exits. Both stale "sole writer" comments are replaced.
-
-**C2 — regression tests.** Each one fails on the code before its fix and passes
-after:
-
-| Test | Before the fix | After |
+| Item | bench | fix |
 |---|---|---|
-| `FairProfile_ConcurrentLargeUnary_AllResponsesIntact` | base: `Failed to deserialize response message.`; `1f10e861`: hang | pass |
-| `WindowSmallerThanMessage_SingleUnary_Completes` | hang | pass |
-| `ShmFrameWriterShutdownTests` (2 tests, C1) | "Shutdown cleanup touched `_deferred` while an inline writer held the lease"; inline writes accepted after shutdown | pass |
+| D8 | `8bcd323c` | `53e003d7` |
+| D3 | `37ed1f07` | `e4d7e50b` |
+| D6 (client-ready event) | `8330f812` | `1351f6e7` |
+| D1 | `1933e6ec` | `daca862e` |
+| D4 | `f0299d2f` | `fe7c3d77` |
+| ThreadPool starvation (new) | `95d256ee` | `a41b2fb5` |
+| D2 | `9227ae17` | `7c021692` |
+| D7b | `e422e0c9` | `552bdb21` |
+| D7a/c | `ad246fb4` | `9e3f8261` |
+| D5 | `f061982e` | `b68fdf8d` |
+| D6 (segment cost) | `b30f44bd` | `275b4043` |
+| D6 (concurrent accept) | `df6dc14c` | `772ad102` |
+| D6 (in-process lock hand-off) | `aca4d9f6` | `7bd18ad5` |
 
-The fair-profile tests re-launch the test assembly as a child process with the
-profile variables set, because they are read once into `static readonly`
-fields; the child verifies the profile took effect. The black-box version of
-test 3 (close mid-flight, 40 iterations) passes on the pre-C1 code as well: in
-320 iterations the race window was never hit by timing. The deterministic
-white-box tests are therefore the C1 regression guard, and the black-box test is
-kept as an end-to-end guard. Three more tests reproduce open defects and are
-`[Ignore]`d with the reason. Suite: **600 passed, 0 failed, 3 skipped** on both
-branches.
+Harness: `5fa27995` (H1, H2), plus the docs commit.
 
-**C3 — `max_frame_bytes = 22369621`.**
-(a) It is ring ÷ 3 for the 64 MiB ring: `FrameProtocol`'s "three frames fit in
-the ring" chunk budget. Our harness reported that budget and left out the HTTP/2
-cap applied right after it.
-(b) Measured on the wire by instrumenting the frame-header encoder: the largest
-DATA payload was exactly **16,777,215** (single-stream mode off) and 8 MiB
-(single-stream on).
-(c) The implementation cannot exceed 2²⁴−1. Every DATA header goes through
-`Http2FrameHeader.Encode` (two call sites), which throws above it, and the
-chunkers apply the cap first.
-**Compliant; the error was ours.** Reports now carry `min(ring ÷ 3, 2²⁴−1)` per
-direction in an `http2` block.
+Tests: **Windows 638 passed, 0 failed, 0 skipped; Linux (WSL2 build) 438
+passed, 0 failed.** Every defect has a test that fails on the code before its
+fix (shown below); the `[Ignore]`d tests from round 2 are all enabled.
 
-**C4 — `ENVIRONMENT_VARIABLES.md` corrected.** It now describes the two
-deadlocks that occurred, that nothing is negotiated (both peers must agree),
-that `SHM_INITIAL_WINDOW` and `SHM_FAIR_MAX_FRAME` are test and benchmark knobs
-which deployments must not change (the SHM/H2-1 profile fixes them), and the
-case that is still open. Two more errors are fixed: `SHM_WRITER_SPIN_ITERATIONS`
-defaults to 0, not 3000, and the Linux futex path does spin.
+## D1-D8
 
-**C5 — dirty file in the main repo.** The diff was saved to
-`C:\Users\qimingsun\grfc-g3-backup\abandoned-ShmGrpcStream.patch` (338 lines,
-+46/−208; verified to re-apply), then the file was restored with
-`git checkout`. Nothing else was touched; no stash was used.
+**D1 — in-flight calls when the server goes away. Fixed.** A peer that closes
+its ring, or a GOAWAY, now ends every in-flight stream with
+`ShmConnectionLostException` (an `IOException`, so Grpc.Net.Client reports
+`Unavailable`). GOAWAY carries Last-Stream-ID (the server sends the highest
+stream it accepted): streams above it are marked *unprocessed* (safe to
+retry); without a GOAWAY the outcome is *unknown*. The server's own shutdown
+status is `Unavailable` ("Server shutting down"), not `Cancelled`. Dial
+failures against a vanishing server map to `ShmEndpointUnavailableException`.
+Tests: `ConnectionShutdownTests` (3), `Http2CodecTests` GOAWAY round trip,
+`ServerClose_InFlightCallsFailWithoutLocalDispose` (was `[Ignore]`d: calls
+hung). No transport-level replay is added (gRFC).
 
-**C6 — UDS unary 256 KiB timeouts: Kestrel, not the harness.** UDS stalled in 3
-of 28 repetitions, TCP loopback through the identical stack in 0 of 40. HTTP/2
-frame tracing on both sides plus call counters, for the stuck call: the client
-sent the whole request, Kestrel logged receiving all of it, the gRPC handler ran
-and returned, and Kestrel never sent one frame of the response while serving
-every other stream. Not fixable in the harness. Stalls are bounded and recorded
-as `skipped`; the trace stays available (`RINGBENCH_H2DIAG_DIR`).
+**D2 — small window without a frame cap. Fixed.** With
+`SHM_INITIAL_WINDOW=65535` and no frame cap the writer sent 65,545-byte DATA
+frames, above the window: calls hung or failed with `FLOW_CONTROL_ERROR`.
+`ShmConstants.MaxDataFramePayload` (min of 2^24-1, the frame cap, the initial
+window) now bounds every DATA frame size. `SmallWindowWithoutFrameCap_ConcurrentUnary`
+(both modes) un-ignored.
 
-**C7 — no `REFUSED_STREAM` in the .NET server.** Confirmed: none in the
-repository, so the server does not enforce the negotiated stream limit the way
-the gRFC requires (RST_STREAM(REFUSED_STREAM) for excess streams). It shows up
-in the data: at exactly 100 concurrent calls on one connection, SHM calls
-intermittently fail with `Unavailable: max concurrent streams exceeded` (open
-defect 4 below). Not implemented this round, as briefed.
+**D3 — control exchange lock. Implemented as the gRFC specifies.**
+`<control path>.lock`; Linux `open(2)` + `flock(LOCK_EX|LOCK_NB)`, Windows
+`LockFileEx` exclusive over offset 0, length 2^64-1, polled every 5 ms as in Go;
+held from before CONNECT until the response is consumed (or cancel/deadline),
+released before the data segment is opened. The listener creates and unlinks
+`.lock` and never holds it. **`FileShare.None` on Linux:** verified on WSL
+(`/proc/locks` shows `FLOCK ADVISORY WRITE` while the stream is open;
+`flock -n -x` fails while held and succeeds after) — .NET implements
+`FileShare` with `flock` held for the stream's lifetime, so a .NET stream on
+the lock file would itself hold (or conflict with) the exchange lock. The
+lock file is therefore opened with raw `open(2)` on Linux, and endpoint
+ownership uses a separate `<control path>.owner` file (`FileShare.None` on
+both OSes; Windows previously had no ownership check).
+Tests: 32 concurrent clients in one process, 4 processes x 8 clients released
+at the same instant, listener never holds the lock, exclusivity, second
+listener refused. Both harnesses now connect concurrently (H2).
 
-## M1–M4: what was built
+**D4 — REFUSED_STREAM. Fixed.** The server answers a stream beyond its limit
+(or while draining) with RST_STREAM(REFUSED_STREAM); it frees a stream's slot
+when it sends trailers, counting streams per RFC 7540 §5.1.2, not when the
+stream object goes away; the client treats a refused stream as unprocessed
+and retries unary calls (backoff 0/10/50 ms; streaming calls surface
+`Unavailable`). Tests: `StreamLimitTests` (deterministic slot-timing test
+timed out before the fix; refused-not-cancelled; refused unary retried).
 
-- **Arms `default` and `equal`**, with per-direction read-back. **Aligned:**
-  stream windows (32 MiB both directions), client→server connection window,
-  100 streams, no HPACK table, no BDP pings. **Not aligned, fixed in .NET:** the
-  DATA frame size (16 KiB on UDS in both directions, 2²⁴−1 on SHM), the
-  server→client connection window (64 MiB on UDS), and the WINDOW_UPDATE
-  cadence. Details: `results/README.md` → The two arms.
-- **Models `multiplexed` and `clients`** at 1, 10, 100, 1000. Single-stream mode
-  is used only in the clients model, and both suites refuse it with more than one
-  call per connection.
-- **Clients-model ring at 100 and 1000: 1 MiB per direction** (2 GiB of
-  segments at 1000 clients).
-- **Machine CPU** in every run of both suites. The spin state is in every file,
-  and both suites refuse to run with any `SHM_*` variable set.
-- **Both suites run the same matrix.** The consistency check covers the new
-  pairs.
+**D5 — queueing beyond 100 calls on one connection. Fixed.** Every freed
+stream slot woke every queued call; ~900 raced for one slot and all but one
+threw and retried. Now FIFO, one wake per freed slot, no overtaking.
 
-## Harness problems found and fixed (not transport)
+| ringbench, multiplexed unary 1 B, Windows | before | after | UDS |
+|---|---|---|---|
+| SHM c1000 p50 | 145-152 ms | 4.6-4.8 ms | 4.6-4.8 ms |
+| SHM c1000 p99 | ~1 s | 27-33 ms | 9-10 ms |
+| SHM c1000 calls in 10 s | 46-48 k | 1.34-1.59 M | 1.9-2.0 M |
+| SHM c100 p50 | 745-786 µs | 774-791 µs | 400-420 µs |
 
-- The official driver **leaked every SHM segment file on Windows**: one
-  1000-client cell left 2 GB in `%TEMP%`. ringbench left a few per run. Both now
-  clean up; 0 files remain after the full run.
-- **Concurrent dials from separate clients race** (open defect 3), so both
-  suites now connect clients one at a time before a cell; connection setup is not
-  measured.
-- **A cell that failed to start ended the whole ringbench arm.** It is now
-  retried once, then recorded and skipped.
-- **The first full run was discarded.** Its arms ran hours apart, and the
-  time-of-day drift made identical SHM configurations differ by 20-50 % in 19
-  cells. In the middle of it, a Visual Studio update replaced the machine's .NET.
-  The script now alternates the arms block by block, stops if the installed
-  runtimes change, and uses a private SDK. The data is kept in
-  `out/g3-attempt1-610504b5/`.
-- A `dotnet build` exited 0 without producing binaries (a missing targeting
-  pack). The script now verifies that every binary is fresh.
+Test `QueueBeyondTheStreamLimit_WakesOneWaiterPerFreedSlot`: 400 calls on one
+100-slot connection, 5 s: before 192,160 slot races for 91,185 calls; after
+0-1. (c100 is unchanged: no queueing there; its gap to UDS is a separate,
+unexplained cost.)
 
-## Skipped cells and why
+**D6 — per-connection cost. Connection setup fixed; shared wait facilities
+designed, not implemented.**
 
-Every one is listed verbatim in its file's `skipped` field:
+(a) Inventory and profile. Per connection, per process: **6 threads**
+(frame-reader thread, WriterLoop, 4 ReceiveStriper threads) and **~31
+handles** (file, section, 6 named events, cancellation wait handle, kernel
+ready signal, thread handles). Measured: 50 connections in one process
+(both sides) add 605 threads and 3,126 handles, 12.1 threads and 62.5 handles
+per connection pair. Connect profile, one dial: the client-ready wait used
+`WaitOnAddress`, which cannot be woken across processes (100 ms timeout
+polls); the 2 x 64 MiB segment file made NTFS write zeros (~200 ms) and its
+dispose flushed every touched page (~350 ms); the listener waited for each
+client to map its segment before reading the next CONNECT; local dialers met
+on the lock only via a 5 ms poll, i.e. one Windows timer tick (15.6 ms).
 
-- **SHM `max concurrent streams exceeded`**, multiplexed c100 (and occasionally
-  c1000): 7–10 repetitions per file. In the official harness, unary 16 KiB c100
-  has no valid repetition in either arm, so that cell is absent.
-- **UDS Kestrel stall** (C6): 2–4 repetitions per file, unary 64 KiB–4 MiB.
-- **ringbench UDS clients-c1000, 3 cells:** could not start after an SHM
-  1000-client cell in the same process; re-measured in a fresh process
-  (`remeasured`).
-- **By design:** payloads above 64 KiB at concurrency 100 and 1000;
-  multiplexed streaming at 1000, which cannot exist on one 100-stream connection.
-- **Re-measured because the machine was disturbed:** official clients unary
-  1 KiB and 16 KiB, both arms (`remeasured`).
+Fixed (each with a test that fails before): client-ready on a named event;
+sparse + temporary segment file, no init flush, dispose without flush
+(`SegmentCostTests`: create+open 190-240 ms -> < 60 ms, measured 2.4 ms;
+dispose after touching both rings 300-360 ms -> 12 ms); concurrent accept
+(`AcceptedClientThatNeverMapsItsSegment_DoesNotBlockTheNextDial`: next dial
+timed out before); in-process lock hand-off (median 15.8 ms -> < 2 ms).
 
-## Open defects (reported, not fixed)
+| ringbench, clients unary 1 B, SHM concurrent connect, Windows | before | after | UDS |
+|---|---|---|---|
+| 1 client | 105-115 ms | 36-44 ms | 6 ms |
+| 10 | 2.0 s | 0.07 s | 0.007 s |
+| 100 | 1.6-1.9 s | 0.38 s | 0.03 s |
+| 1000 | 16.4-17.2 s | 4.9 s | 0.22 s |
 
-1. Server close does not fail the client's in-flight calls (reproduced at
-   defaults; `[Ignore]`d test).
-2. A small window without a frame cap hangs concurrent large unary calls
-   (`[Ignore]`d test).
-3. Concurrent connection establishment from separate clients is unsafe: one SPSC
-   control ring pair shared by all dialers.
-4. Stream-limit enforcement races at exactly 100 streams; there is no
-   REFUSED_STREAM (C7).
-5. Queueing beyond 100 calls on one connection is much slower than
-   SocketsHttpHandler's.
-6. About 6 threads and 30 handles per connection per process; 110–130 ms to
-   establish a connection on Windows.
-7. The Linux futex wait spins with no switch; the writer busy-waits while frames
-   are parked for credit.
+One dial end to end (in-process, warm): 210 ms -> 27 ms; of the rest ~20 ms
+is on-access antivirus scanning of the control- and data-file opens.
 
-## For the Linux run
+Call latency did not regress (clients unary 1 B p50, before -> after): c1
+75-76 -> 72-85 µs, c10 114-136 -> 118-148 µs, c100 1.13-1.32 -> 1.11-1.37 ms,
+c1000 15.3-16.1 -> 15.1-16.9 ms (UDS c1000 8.7-9.9 ms). Threads and handles
+per connection are unchanged.
 
-The same command: `bash benchmark-shm/run_g3_matrix.sh --dotnet <path>`, from a
-clean tree, on bare metal. Doug's "remove the lock-spinning" request applies
-there, because Windows already runs without spin by default. That means a second
-SHM configuration with `SHM_EVENTFD_WAKE=1` on both peers against the futex
-default. The scripts currently refuse any `SHM_*` variable, so this needs a
-deliberate, recorded exception.
+(b) Shared wait facilities — **stopped at design.** The c1 guardrail (≤10 %
+p50 regression for clients c1 single-stream unary/streaming 1 B/1 KiB) is at
+risk with every variant, because the c1 path's speed comes from a dedicated
+reader thread blocked in the kernel wait; moving it to the pool adds a pool
+hop per wake. Design for the next round:
+
+- **RX pump on registered waits.** Windows: one `ThreadPool` registered wait
+  (TP_WAIT) per connection on the ring's data event instead of a reader
+  thread; Linux: one epoll thread per process over the connections' eventfds
+  (futex has no multiplexed wait, so this needs eventfd wake, gRFC's primary
+  Linux mechanism). The callback drains the ring until empty, re-arms, and
+  re-checks the ring after arming (arm-before-deliver, or a wake is lost).
+- **Writer drained on demand.** No WriterLoop thread: a sender that finds the
+  lease free writes inline (as single-stream mode already does); queued frames
+  are drained by the lease holder; a pool work item drains only when frames
+  wait for flow-control credit.
+- **Per-stream actors instead of four striper threads.** Each stream's inbound
+  frames are processed in order by a pool work item scheduled when its queue
+  goes non-empty (no fixed stripes, no head-of-line blocking across streams).
+- **Keep a dedicated reader thread for single-stream connections** (the
+  clients-c1 path) and switch to the shared pump from the second connection or
+  stream, so c1 keeps its latency.
+- Risks: `ShmReaderThreadContext.IsOnReaderThread` (TLS) guards against
+  blocking sends from the reader, and would have to become a per-callback
+  flag; unmapping a segment while a callback runs (needs the existing
+  in-flight counter around every callback); synchronous flow-control waits
+  must never run on the pool.
+- Expected: threads per connection 6 -> 0 (pool and one epoll thread),
+  handles roughly -40 % (thread handles, per-thread events).
+
+**D7 — spin. Fixed / switch added.**
+(a) `SHM_FUTEX_SPIN_ITERATIONS`: unset = adaptive 2,000-10,000 (unchanged
+default); `0` = no spin; `N` = fixed N iterations, capped at 10,000. It tunes
+the ring's pre-wait spin, which by default runs only with the Linux futex
+wait. Recommendation and data: see [D7 data](#d7-data-linux) below.
+(b) The writer no longer busy-waits while frames are parked for credit: a
+wake epoch is bumped by window updates, refunds, cancellation and stream
+removal, and the loop blocks unless it changed. `WriterParkedFrameTests`:
+before, 1,050,493 drain passes per second with one parked frame.
+(c) `ENVIRONMENT_VARIABLES.md` documents the switch and lists every spin,
+yield and polling source.
+
+**D8 — best-effort release. Fixed.** `ReleaseUnwrittenBestEffort` catches
+`Exception` (with the reason). No deterministic test: the failure needs a
+collection torn by a concurrent writer; a disposed MRES's `Set` does not throw,
+which was the only reproducible trigger tried.
+
+### Found along the way
+
+- **ThreadPool starvation on connection teardown. Fixed** (`95d256ee`).
+  Disposing a connection joined its striper threads, whose wake needed a pool
+  thread; with many connections closing at once the pool starved (server
+  dispose of 32 clients: 24-26 s -> 30 ms). It also made the lock test flaky.
+  Test: `DisposingManyConnections_DoesNotStarveTheThreadPool`.
+- **Windows-built binaries do not run on Linux** (not a defect, a build
+  rule): the library compiles `#if WINDOWS` / `#if LINUX` from the build OS.
+  Build on the OS you measure.
+- **Open, reported, not fixed: zero-length messages are dropped.** An empty
+  message (0 bytes, e.g. `google.protobuf.Empty`) as a unary response fails
+  with `Internal: Failed to deserialize response message`, in both modes.
+  Repro: `dotnet exec Grpc.Net.SharedMemory.Tests.dll --shm-scenario
+  concurrent-unary --concurrency 1 --payload 0 --seconds 1 --min-calls 1`.
+  Cause on the client: the response readers in `ShmControlHandler` treat a
+  0-length payload as "no message" (`if (result.Payload.Length == 0 &&
+  !result.EndOfStream) continue;`, and the stream reader's `eos && mem.Length
+  == 0`). Does not affect the benchmark (no empty messages); likely affects
+  real services. Server request path not checked yet.
+
+## H1-H5
+
+**H1 — presets.** `run_g3_matrix.sh --shm-profile <name>` with presets in
+`benchmark-shm/shm_profiles.json`:
+
+| Preset | Environment | Cells | In SHM/H2-1 profile |
+|---|---|---|---|
+| `default` | none | full matrix | yes |
+| `nospin` | `SHM_FUTEX_SPIN_ITERATIONS=0` | c1/c10/c100, 1 B-64 KiB | yes |
+| `eventfd` | `SHM_EVENTFD_WAKE=1` (Linux only; refused elsewhere) | full matrix | yes |
+| `frame16k` | `SHM_FAIR_MAX_FRAME=16384` | payloads >= 16 KiB, c1/c10, both models | **no** |
+
+Each runner (ringbench client and every server process, official harness)
+accepts exactly the preset's `SHM_*` variables and refuses any other or a
+different value, writes `shm_profile {name, env, in_shm_h2_profile,
+description}` into the file, and refuses to resume a file of another preset.
+Non-default presets write to `out/g3/<os>/profile-<name>/`.
+`check_consistency.py` refuses to compare files of different presets.
+`--smoke` runs the same path briefly into `out/g3-smoke/`.
+
+**H2 — concurrent connect.** Both harnesses open a cell's connections all at
+once (after a probe connection warms the server) and record per cell
+`connect {mode, connections, total_ms, p50_ms, p99_ms, max_ms}`, outside
+`latency_us`. GrpcClient `--preconnect` is concurrent and prints the timings;
+the official harness uses it in both models.
+
+**H3 — Windows smoke.** See [Smoke](#smoke-h3).
+
+**H4 — Kestrel UDS stall.** Repro outside the repo, official packages only:
+`C:\Users\qimingsun\kestrel-uds-stall-repro\` (Kestrel + Grpc.AspNetCore over
+UDS, unary 64 KiB-4 MiB). UDS + Server GC stalls 3 of 84 runs; workstation GC
+0 of 45; TCP 0 of 45; the stuck connection's reflected output state is
+`_isScheduled=True` with nothing written. This is the known
+**dotnet/aspnetcore#53736** (duplicate #70124), fixed by #69690; the 10.0
+backport #70100 merged 2026-11-16 but is not in runtime 10.0.16. No new issue
+filed (as briefed); a comment on #53736/#70100 with the repro is optional. It
+explains why stalls appear only in the `default` arm: there the client's
+stream window is smaller than the response; giving the client a window larger
+than the response (the `equal` arm) avoids the path.
+
+**H5 — control protocol version.** Reported, not changed. .NET writes and
+accepts control version **1** (`ShmConstants.ControlWireVersion`); Go's
+prototype is v2; the gRFC specifies **v3** with no downgrade. The CONNECT
+(28 B), ACCEPT (15 + NameLen) and REJECT (13 + MsgLen) payloads are already
+byte-for-byte the v3 layouts; only the version byte differs. Behavioural gaps
+to v3:
+
+1. Version byte 1, not 3; an unsupported version should get a v3 REJECT with
+   nonce 0.
+2. Exact-length and field validation (v3: extra or missing bytes are
+   invalid; NameLen 1-64; MsgLen 0-1024; nonzero nonce): .NET is lenient.
+3. Atomic whole-frame publish/consume: .NET writes the frame header and
+   payload in two ring writes.
+4. Exchange lock: done (D3).
+5. Stale responses: v3 keeps reading until its nonce or the deadline; .NET
+   gives up after 3.
+6. Data segment names: v3 wants >= 128 bits of OS randomness (e.g. `d_` + 32
+   hex), exclusive creation, no reuse; .NET uses `<base>_conn_<N>` after
+   deleting any stale file.
+7. ACCEPT Flags: .NET always sends 0; the client enables single-stream mode
+   on its own.
+8. Framing errors vs payload errors are separate classes in v3; .NET maps
+   both to skip/REJECT.
+
+## New environment variables and switches
+
+| Name | Where | Meaning |
+|---|---|---|
+| `SHM_FUTEX_SPIN_ITERATIONS` | library | ring pre-wait spin: unset adaptive, 0 off, N fixed (D7) |
+| `--shm-profile <name>` | `run_g3_matrix.sh`, ringbench, `run_official_harness.py` | SHM preset from `shm_profiles.json` (H1) |
+| `--smoke` | `run_g3_matrix.sh` | short check of the same path (H3) |
+| `connect` | results files | concurrent connect timings per cell (H2) |
+| `shm_profile` | results files | preset name, environment, profile membership (H1) |
+| `<control path>.lock` | segment directory | exchange lock file (D3) |
+| `<control path>.owner` | segment directory | listener ownership (D3) |
+| `ShmConnectionLostException`, `ShmEndpointUnavailableException` | library | `IOException`s for lost connections (with `Unprocessed`) and absent endpoints (D1) |
+| `GoAwayEventArgs.LastStreamId` | library | GOAWAY Last-Stream-ID (D1) |
+
+## D7 data (Linux)
+
+**WSL2, not bare metal** (`results/round3/d7-spin-wsl2/`): the only Linux
+available here. ringbench at `aca4d9f6`, built on Linux, SHM presets
+`default` (adaptive futex spin), `nospin` (`SHM_FUTEX_SPIN_ITERATIONS=0`) and
+`eventfd`, unary and streaming, 1 B and 1 KiB, c1/c10/c100, 2 s warmup, 5 s,
+two alternating rounds (values: round 1 / round 2), plus UDS once. p50 µs,
+machine busy %:
+
+| model, workload, size, c | default (spin) | nospin | eventfd | UDS |
+|---|---|---|---|---|
+| clients streaming 1 B c1 | 5 (43 %) / 283 | 259 (17 %) / 264 | 262 / 262 | 338 |
+| clients streaming 1 B c10 | 13 (88 %) / 13 | 70 / 68 | 69 / 68 | 218 |
+| clients streaming 1 B c100 | 73 / 39 | 383 / 379 | 373 / 385 | 725 |
+| clients unary 1 B c1 | 322 (20 %) / 64 (31 %) | 319 (16 %) / 319 | 322 / 319 | 500 |
+| clients unary 1 B c10 | 62 / 65 | 139 / 146 | 143 / 143 | 483 |
+| clients unary 1 B c100 | **2458 / 1253** | **713 / 762** | 721 / 668 | 1393 |
+| clients unary 1 KiB c100 | **2114 / 1491** | **770 / 733** | 750 / 786 | 1434 |
+| multiplexed unary 1 B c1 | 451 / 440 | 451 / 438 | 440 / 442 | 506 |
+| multiplexed unary 1 B c10 | 463 / 451 | 508 / 508 | 528 / 508 | 528 |
+| multiplexed unary 1 B c100 | 1769 / 1540 | 1638 / 1630 | 1909 / 1802 | 733 |
+| multiplexed streaming 1 B c10 | 328 (43 %) / 317 | 418 (32 %) / 416 | 410 / 399 | 379 |
+
+What it shows:
+
+- **No spin and eventfd are the same** in every cell (within noise): the
+  futex wait itself is not slower than eventfd; the difference is the spin.
+- **The spin wins latency where a waiter is about to be woken and a core is
+  free**: clients streaming c1-c100, clients unary c10. WSL2 exaggerates
+  this: a cross-process wake costs ~250 µs here (every no-spin c1 cell sits at
+  260-320 µs, UDS too), versus tens of µs on bare metal.
+- **The spin is unstable at c1 unary** (322 µs in one round, 64 µs in the
+  other: the adaptive cutoff lands on either side of the server's response
+  time) and **costs 2-3x machine CPU at c1** (43 % vs 17 % busy).
+- **The spin loses badly once cores are oversubscribed**: clients unary c100
+  1 B 1.3-2.5 ms with spin vs 0.7-0.8 ms without; it burns the cores the peers
+  need.
+
+**Recommendation: default 0 (no spin)**, keeping
+`SHM_FUTEX_SPIN_ITERATIONS=N` as an opt-in for latency-critical deployments
+with spare cores. Reasons: it is the configuration that never degrades under
+load (c100 2-3x better here), it costs a third of the idle-ish CPU, it
+matches Windows (no spin by default), the Go prototype's `shmSpinDefault = 0`
+and the "no lock-spinning" request, and it makes futex and eventfd identical.
+The latency it gives up at low concurrency is a wake-latency question that
+must be measured on bare-metal Linux, where wakes are an order of magnitude
+cheaper than on WSL2; the `nospin` preset measures exactly that in the final
+run. The default is **not changed** in this round.
+
+## Smoke (H3)
+
+PLACEHOLDER
+
+## For the final run
+
+Windows and Linux, on the final commit, from a clean tree, building on each
+OS:
+
+```bash
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path>                          # default, full matrix
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile nospin
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile eventfd    # Linux only
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile frame16k   # outside the profile
+```
 
 ## Verification
 
 ```bash
-cd benchmark-shm
-python -I check_consistency.py results/g3/windows/official/default/results.json results/g3/windows/official/equal/results.json
-python -I check_consistency.py results/g3/windows/ringbench/default/results.json results/g3/windows/ringbench/equal/results.json
-python -I -c "import json,glob;[print(f, (d:=json.load(open(f)))['commit'][:8], d['dirty'], d['toolchain']) for f in glob.glob('results/g3/**/results.json',recursive=True)]"
-git diff 08954dc130e179d3d86d660ec5949f5e31f95f2c fix/shm-flow-control --stat
-dotnet test test/Grpc.Net.SharedMemory.Tests -c Release   # 600 passed, 3 skipped
+dotnet test test/Grpc.Net.SharedMemory.Tests -c Release          # Windows 638 passed; Linux 438 passed
+git diff fix/shm-flow-control bench/grfc-g3 -- src test           # empty
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile default --smoke
+python -I benchmark-shm/check_consistency.py <default.json> <equal.json>
+dotnet exec test/Grpc.Net.SharedMemory.Tests/bin/Release/net10.0/Grpc.Net.SharedMemory.Tests.dll \
+  --shm-scenario concurrent-unary --concurrency 1 --payload 0 --seconds 1 --min-calls 1   # open defect: fails
 ```

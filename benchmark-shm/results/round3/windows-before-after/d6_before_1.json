@@ -1,0 +1,481 @@
+{
+  "schema": "grfc-g3-bench-v1",
+  "lang": "dotnet",
+  "commit": "d6-before",
+  "dirty": false,
+  "toolchain": ".NET 10.0.16 / .NET 10.0.16",
+  "os": "windows",
+  "arch": "amd64",
+  "cpu": "AMD64 Family 25 Model 1 Stepping 1, AuthenticAMD",
+  "cores": 16,
+  "threads": 16,
+  "arm": "default",
+  "process_model": "separate",
+  "concurrency_models": {
+    "multiplexed": "one client, one connection, N concurrent calls; SHM single-stream mode off; above 100 calls the excess queue for stream slots on both transports",
+    "clients": "N clients in one client process, each with its own channel and connection and one call in flight; SHM single-stream mode on"
+  },
+  "clients_ring_bytes_at_high_concurrency": 1048576,
+  "high_concurrency_rule": "concurrency \u003E= 100 runs payloads up to 65536 B only",
+  "shm_profile": {
+    "name": "default",
+    "env": {},
+    "in_shm_h2_profile": true,
+    "description": "Library defaults, the gRFC SHM/H2-1 profile. The full matrix."
+  },
+  "spin": {
+    "SHM_WRITER_SPIN_ITERATIONS": null,
+    "SHM_WIN_ALLOW_SPIN": null,
+    "SHM_EVENTFD_WAKE": null,
+    "SHM_FUTEX_SPIN_ITERATIONS": null,
+    "writer_loop_spin_iterations": 0,
+    "ring_wait_adaptive_spin": "off (Windows default; SHM_WIN_ALLOW_SPIN unset)",
+    "single_stream_idle_yield": "one Thread.Yield per writer idle-\u003Eblock transition, only on single-stream connections (clients model)",
+    "mres_default_spin": ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
+    "deferred_frame_wait": "blocks until a window update, refund, cancel or stream removal (no busy wait)"
+  },
+  "system_cpu_method": "GetSystemTimes, busy percent of all logical CPUs over the measurement window",
+  "started_utc": "2026-12-11T06:59:26.4618378Z",
+  "blocks_started_utc": [
+    "2026-12-11T06:59:26.4620130Z"
+  ],
+  "runs": [
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": true,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 75.264,
+        "p90": 134.144,
+        "p99": 259.072,
+        "mean": 92.888
+      },
+      "throughput_mb_per_s": 0.01,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 286.132,
+      "system_cpu_percent": 28.156,
+      "system_cpu_busy_cores": 4.505,
+      "rss_peak_mb": 246.836,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 107304,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 108.534,
+        "p50_ms": 104.706,
+        "p99_ms": 104.706,
+        "max_ms": 104.706,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": null,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 220.16,
+        "p90": 272.384,
+        "p99": 403.456,
+        "mean": 231.855
+      },
+      "throughput_mb_per_s": 0.004,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 606.127,
+      "system_cpu_percent": 23.709,
+      "system_cpu_busy_cores": 3.793,
+      "rss_peak_mb": 132.527,
+      "ring_bytes": null,
+      "stream_window_bytes": 786432,
+      "max_frame_bytes": 16384,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 786432,
+          "connection_window": 1048576,
+          "max_frame": 16384
+        },
+        "server_to_client": {
+          "stream_window": 65535,
+          "stream_window_grows_to": 16777216,
+          "connection_window": 67108864,
+          "max_frame": 16384
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 4096,
+        "kestrel_max_frame_size_setting": 16384,
+        "client_dynamic_window_sizing": true,
+        "notes": "Not configurable in .NET: SocketsHttpHandler always sends 16 KiB DATA frames and advertises no SETTINGS_MAX_FRAME_SIZE, so Kestrel sends 16 KiB too; the client\u0027s connection receive window is a fixed 64 MiB. Window-update thresholds differ from SHM."
+      },
+      "ops_total": 43050,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 5.847,
+        "p50_ms": 5.766,
+        "p99_ms": 5.766,
+        "max_ms": 5.766,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": true,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 136.192,
+        "p90": 270.336,
+        "p99": 679.936,
+        "mean": 178.066
+      },
+      "throughput_mb_per_s": 0.053,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 217.368,
+      "system_cpu_percent": 97.67,
+      "system_cpu_busy_cores": 15.627,
+      "rss_peak_mb": 908.156,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 559103,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 1987.404,
+        "p50_ms": 899.248,
+        "p99_ms": 1986.398,
+        "max_ms": 1986.398,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": null,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 211.968,
+        "p90": 362.496,
+        "p99": 692.224,
+        "mean": 245.594
+      },
+      "throughput_mb_per_s": 0.039,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 272.327,
+      "system_cpu_percent": 84.243,
+      "system_cpu_busy_cores": 13.479,
+      "rss_peak_mb": 168.676,
+      "ring_bytes": null,
+      "stream_window_bytes": 786432,
+      "max_frame_bytes": 16384,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 786432,
+          "connection_window": 1048576,
+          "max_frame": 16384
+        },
+        "server_to_client": {
+          "stream_window": 65535,
+          "stream_window_grows_to": 16777216,
+          "connection_window": 67108864,
+          "max_frame": 16384
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 4096,
+        "kestrel_max_frame_size_setting": 16384,
+        "client_dynamic_window_sizing": true,
+        "notes": "Not configurable in .NET: SocketsHttpHandler always sends 16 KiB DATA frames and advertises no SETTINGS_MAX_FRAME_SIZE, so Kestrel sends 16 KiB too; the client\u0027s connection receive window is a fixed 64 MiB. Window-update thresholds differ from SHM."
+      },
+      "ops_total": 405991,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 7.424,
+        "p50_ms": 7.155,
+        "p99_ms": 7.318,
+        "max_ms": 7.318,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": true,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 1318.912,
+        "p90": 3031.04,
+        "p99": 9175.04,
+        "mean": 1669.951
+      },
+      "throughput_mb_per_s": 0.057,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 225.115,
+      "system_cpu_percent": 98.05,
+      "system_cpu_busy_cores": 15.688,
+      "rss_peak_mb": 935.785,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 598444,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 1638.956,
+        "p50_ms": 840.113,
+        "p99_ms": 1614.661,
+        "max_ms": 1628.635,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": null,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 1044.48,
+        "p90": 1466.368,
+        "p99": 2506.752,
+        "mean": 1153.743
+      },
+      "throughput_mb_per_s": 0.082,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 145.92,
+      "system_cpu_percent": 89.525,
+      "system_cpu_busy_cores": 14.324,
+      "rss_peak_mb": 239.328,
+      "ring_bytes": null,
+      "stream_window_bytes": 786432,
+      "max_frame_bytes": 16384,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 786432,
+          "connection_window": 1048576,
+          "max_frame": 16384
+        },
+        "server_to_client": {
+          "stream_window": 65535,
+          "stream_window_grows_to": 16777216,
+          "connection_window": 67108864,
+          "max_frame": 16384
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 4096,
+        "kestrel_max_frame_size_setting": 16384,
+        "client_dynamic_window_sizing": true,
+        "notes": "Not configurable in .NET: SocketsHttpHandler always sends 16 KiB DATA frames and advertises no SETTINGS_MAX_FRAME_SIZE, so Kestrel sends 16 KiB too; the client\u0027s connection receive window is a fixed 64 MiB. Window-update thresholds differ from SHM."
+      },
+      "ops_total": 865841,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 32.273,
+        "p50_ms": 18.856,
+        "p99_ms": 27.15,
+        "max_ms": 27.525,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 1000,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1000,
+      "shm_single_stream": true,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 16121.856,
+        "p90": 33030.144,
+        "p99": 76021.76,
+        "mean": 19610.598
+      },
+      "throughput_mb_per_s": 0.048,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 259.934,
+      "system_cpu_percent": 95.097,
+      "system_cpu_busy_cores": 15.216,
+      "rss_peak_mb": 1683.715,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 510886,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1000,
+        "total_ms": 16373.504,
+        "p50_ms": 8213.235,
+        "p99_ms": 16040.402,
+        "max_ms": 16344.126,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "uds",
+      "payload_bytes": 1,
+      "concurrency": 1000,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1000,
+      "shm_single_stream": null,
+      "warmup_s": 3,
+      "duration_s": 10,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 8716.288,
+        "p90": 14090.24,
+        "p99": 85983.232,
+        "mean": 11620.075
+      },
+      "throughput_mb_per_s": 0.082,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 133.962,
+      "system_cpu_percent": 83.794,
+      "system_cpu_busy_cores": 13.407,
+      "rss_peak_mb": 812.621,
+      "ring_bytes": null,
+      "stream_window_bytes": 786432,
+      "max_frame_bytes": 16384,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 786432,
+          "connection_window": 1048576,
+          "max_frame": 16384
+        },
+        "server_to_client": {
+          "stream_window": 65535,
+          "stream_window_grows_to": 16777216,
+          "connection_window": 67108864,
+          "max_frame": 16384
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 4096,
+        "kestrel_max_frame_size_setting": 16384,
+        "client_dynamic_window_sizing": true,
+        "notes": "Not configurable in .NET: SocketsHttpHandler always sends 16 KiB DATA frames and advertises no SETTINGS_MAX_FRAME_SIZE, so Kestrel sends 16 KiB too; the client\u0027s connection receive window is a fixed 64 MiB. Window-update thresholds differ from SHM."
+      },
+      "ops_total": 859969,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1000,
+        "total_ms": 217.004,
+        "p50_ms": 97.143,
+        "p99_ms": 130.967,
+        "max_ms": 134.986,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    }
+  ],
+  "complete": true
+}

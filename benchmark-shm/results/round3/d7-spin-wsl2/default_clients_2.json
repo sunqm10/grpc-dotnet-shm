@@ -1,0 +1,681 @@
+{
+  "schema": "grfc-g3-bench-v1",
+  "lang": "dotnet",
+  "commit": "d7",
+  "dirty": false,
+  "toolchain": ".NET 10.0.5 / .NET 10.0.5",
+  "os": "linux-wsl2",
+  "arch": "amd64",
+  "cpu": "AMD EPYC 7763 64-Core Processor",
+  "cores": 8,
+  "threads": 16,
+  "arm": "default",
+  "process_model": "separate",
+  "concurrency_models": {
+    "multiplexed": "one client, one connection, N concurrent calls; SHM single-stream mode off; above 100 calls the excess queue for stream slots on both transports",
+    "clients": "N clients in one client process, each with its own channel and connection and one call in flight; SHM single-stream mode on"
+  },
+  "clients_ring_bytes_at_high_concurrency": 1048576,
+  "high_concurrency_rule": "concurrency \u003E= 100 runs payloads up to 65536 B only",
+  "shm_profile": {
+    "name": "default",
+    "env": {},
+    "in_shm_h2_profile": true,
+    "description": "Library defaults, the gRFC SHM/H2-1 profile. The full matrix."
+  },
+  "spin": {
+    "SHM_WRITER_SPIN_ITERATIONS": null,
+    "SHM_WIN_ALLOW_SPIN": null,
+    "SHM_EVENTFD_WAKE": null,
+    "SHM_FUTEX_SPIN_ITERATIONS": null,
+    "writer_loop_spin_iterations": 0,
+    "ring_wait_adaptive_spin": "ON: futex path spins 2000-10000 iterations (adaptive) before blocking; SHM_FUTEX_SPIN_ITERATIONS=0 turns it off",
+    "single_stream_idle_yield": "one Thread.Yield per writer idle-\u003Eblock transition, only on single-stream connections (clients model)",
+    "mres_default_spin": ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
+    "deferred_frame_wait": "blocks until a window update, refund, cancel or stream removal (no busy wait)"
+  },
+  "system_cpu_method": "/proc/stat aggregate, busy percent of all logical CPUs over the measurement window",
+  "started_utc": "2026-12-11T07:35:48.7179627Z",
+  "blocks_started_utc": [
+    "2026-12-11T07:35:48.7181136Z"
+  ],
+  "runs": [
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 64,
+        "p90": 321.536,
+        "p99": 471.04,
+        "mean": 111.488
+      },
+      "throughput_mb_per_s": 0.009,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 521.998,
+      "system_cpu_percent": 30.667,
+      "system_cpu_busy_cores": 4.907,
+      "rss_peak_mb": 203.336,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 44655,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 33.911,
+        "p50_ms": 30.592,
+        "p99_ms": 30.592,
+        "max_ms": 30.592,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 64.512,
+        "p90": 471.04,
+        "p99": 3424.256,
+        "mean": 241.608
+      },
+      "throughput_mb_per_s": 0.039,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 332.958,
+      "system_cpu_percent": 86.233,
+      "system_cpu_busy_cores": 13.797,
+      "rss_peak_mb": 483.59,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 206546,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 49.033,
+        "p50_ms": 43.759,
+        "p99_ms": 44.991,
+        "max_ms": 44.991,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 1253.376,
+        "p90": 3653.632,
+        "p99": 46661.632,
+        "mean": 2985.154
+      },
+      "throughput_mb_per_s": 0.032,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 407.799,
+      "system_cpu_percent": 84.853,
+      "system_cpu_busy_cores": 13.576,
+      "rss_peak_mb": 519.332,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 167457,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 237.514,
+        "p50_ms": 191.62,
+        "p99_ms": 230.766,
+        "max_ms": 232.919,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 73.216,
+        "p90": 309.248,
+        "p99": 421.888,
+        "mean": 123.586
+      },
+      "throughput_mb_per_s": 7.879,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 560.076,
+      "system_cpu_percent": 29.703,
+      "system_cpu_busy_cores": 4.752,
+      "rss_peak_mb": 439.246,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 40341,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 6.46,
+        "p50_ms": 6.392,
+        "p99_ms": 6.392,
+        "max_ms": 6.392,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 84.992,
+        "p90": 569.344,
+        "p99": 4128.768,
+        "mean": 306.107
+      },
+      "throughput_mb_per_s": 31.842,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 411.628,
+      "system_cpu_percent": 84.124,
+      "system_cpu_busy_cores": 13.46,
+      "rss_peak_mb": 1257.859,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 163059,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 43.513,
+        "p50_ms": 39.18,
+        "p99_ms": 42.659,
+        "max_ms": 42.659,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "unary",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 1490.944,
+        "p90": 3850.24,
+        "p99": 50331.648,
+        "mean": 3082.196
+      },
+      "throughput_mb_per_s": 31.605,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 420.983,
+      "system_cpu_percent": 85.121,
+      "system_cpu_busy_cores": 13.619,
+      "rss_peak_mb": 811.539,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 162840,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 237.116,
+        "p50_ms": 198.832,
+        "p99_ms": 229.259,
+        "max_ms": 229.62,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 282.624,
+        "p90": 452.608,
+        "p99": 692.224,
+        "mean": 318.94
+      },
+      "throughput_mb_per_s": 0.003,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 895.36,
+      "system_cpu_percent": 18.752,
+      "system_cpu_busy_cores": 3,
+      "rss_peak_mb": 185.992,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 15662,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 6.806,
+        "p50_ms": 6.699,
+        "p99_ms": 6.699,
+        "max_ms": 6.699,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 12.672,
+        "p90": 112.128,
+        "p99": 1540.096,
+        "mean": 78.921
+      },
+      "throughput_mb_per_s": 0.121,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 110.388,
+      "system_cpu_percent": 87.804,
+      "system_cpu_busy_cores": 14.049,
+      "rss_peak_mb": 276.965,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 632107,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 44.478,
+        "p50_ms": 39.877,
+        "p99_ms": 43.583,
+        "max_ms": 43.583,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 38.656,
+        "p90": 3342.336,
+        "p99": 11862.016,
+        "mean": 1470.326
+      },
+      "throughput_mb_per_s": 0.065,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 216.314,
+      "system_cpu_percent": 91.517,
+      "system_cpu_busy_cores": 14.643,
+      "rss_peak_mb": 309.176,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 339772,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 234.028,
+        "p50_ms": 197.628,
+        "p99_ms": 230.335,
+        "max_ms": 230.75,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 1,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 1,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 4.992,
+        "p90": 33.536,
+        "p99": 91.648,
+        "mean": 12.524
+      },
+      "throughput_mb_per_s": 77.257,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 84.581,
+      "system_cpu_percent": 43.91,
+      "system_cpu_busy_cores": 7.026,
+      "rss_peak_mb": 463.375,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 395558,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 1,
+        "total_ms": 7.329,
+        "p50_ms": 7.236,
+        "p99_ms": 7.236,
+        "max_ms": 7.236,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 10,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 10,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 27.776,
+        "p90": 212.992,
+        "p99": 2588.672,
+        "mean": 134.402
+      },
+      "throughput_mb_per_s": 72.537,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 190.603,
+      "system_cpu_percent": 88.631,
+      "system_cpu_busy_cores": 14.181,
+      "rss_peak_mb": 2212.844,
+      "ring_bytes": 67108864,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 16777215,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 16777215
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 371445,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 10,
+        "total_ms": 43.807,
+        "p50_ms": 38.256,
+        "p99_ms": 43.112,
+        "max_ms": 43.112,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    },
+    {
+      "workload": "streaming",
+      "transport": "shm",
+      "payload_bytes": 1024,
+      "concurrency": 100,
+      "arm": "default",
+      "concurrency_model": "clients",
+      "connections": 100,
+      "shm_single_stream": true,
+      "warmup_s": 2,
+      "duration_s": 5,
+      "repetitions": 1,
+      "latency_us": {
+        "p50": 202.752,
+        "p90": 3964.928,
+        "p99": 19005.44,
+        "mean": 1933.808
+      },
+      "throughput_mb_per_s": 50.456,
+      "throughput_counts_both_directions": false,
+      "cpu_us_per_op": 283.431,
+      "system_cpu_percent": 91.319,
+      "system_cpu_busy_cores": 14.611,
+      "rss_peak_mb": 702.254,
+      "ring_bytes": 1048576,
+      "stream_window_bytes": 33554432,
+      "max_frame_bytes": 349525,
+      "http2": {
+        "client_to_server": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "server_to_client": {
+          "stream_window": 33554432,
+          "connection_window": 2147483647,
+          "max_frame": 349525
+        },
+        "max_concurrent_streams_per_connection": 100,
+        "hpack_dynamic_table": 0,
+        "notes": "SHM/H2-1 profile values; nothing is negotiated, each peer applies them. The connection window is not enforced (the ring provides back-pressure). The receiver also grants credit for a whole message once its length prefix is read."
+      },
+      "ops_total": 258468,
+      "connect": {
+        "mode": "concurrent",
+        "connections": 100,
+        "total_ms": 230.019,
+        "p50_ms": 178.957,
+        "p99_ms": 224.608,
+        "max_ms": 225.685,
+        "measures": "each connection\u0027s first call (empty request and response), all connections started at once, after a probe connection warmed the server"
+      }
+    }
+  ],
+  "complete": true
+}

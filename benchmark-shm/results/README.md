@@ -18,6 +18,12 @@ Two suites run the same matrix: the **official** gRPC .NET perf harness
 (`benchmark-shm/ringbench`), which adds client and server CPU per call and
 memory.
 
+> **Preview.** The Windows data below was measured at commit `f8db88f2`.
+> Several transport defects it shows have since been fixed (round 3: see
+> [Transport defects and limitations](#transport-defects-and-limitations)),
+> so the final data will be re-measured on the final commit, together with
+> Linux. Quote these numbers only as a preview of `f8db88f2`.
+
 **Platform status: Windows only.** Linux is the primary target and will be
 measured on bare metal with the same command. Earlier Linux figures came from
 WSL2 and are not Linux results; see [Historical data](#historical-data).
@@ -56,23 +62,38 @@ slower.
 `—` no valid repetition (see [Gaps](#gaps)). Multiplexed streaming at 1000
 cannot exist: one connection carries at most 100 streams on both transports.
 
-What this says:
+What this says (at `f8db88f2`):
 
 - **Large messages: SHM is faster at every concurrency up to 100**, 1.4-8.1x,
   with settings equalised.
-- **Small messages depend on how connections are used.**
-  - One call in flight on few connections: SHM is much faster, 3.2-3.4x unary
-    and 5.4-5.7x streaming at one client (SHM 62 µs vs UDS 209 µs, unary 1 B).
-  - Ten clients: 1.1-1.9x.
-  - **100 and 1000 clients: SHM is at parity or slower** (0.6-1.0x). Each SHM
-    connection costs the client about 6 threads and 30 handles (the server the
-    same again), so 1000 connections mean 6000 threads per process, and both
-    transports saturate the machine (88-97 % busy). UDS needs no threads per
-    connection.
-  - Many calls sharing one connection: about parity at 10, **slower at 100
-    (0.8x) and much slower at 1000 (0.3x, 13.4 ms vs 4.2 ms)**: past the
-    100-stream limit SHM's connection pool queues calls far less efficiently
-    than SocketsHttpHandler.
+- **Small messages depend on how connections are used.** One call in flight on
+  few connections: SHM is much faster, 3.2-3.4x unary and 5.4-5.7x streaming at
+  one client (SHM 62 µs vs UDS 209 µs, unary 1 B); ten clients 1.1-1.9x. At 100
+  and 1000 clients SHM is at parity or slower (0.6-1.0x); many calls sharing one
+  connection are about parity at 10, slower at 100 (0.8x) and much slower at
+  1000 (0.3x, 13.4 ms vs 4.2 ms).
+
+  These small-message results have two different kinds of cause:
+
+  - **Protocol (holds for any implementation).** A ring transfer avoids the
+    socket path's system calls and kernel copies, which is what wins at one
+    call in flight. A wake still crosses processes through the OS (a named
+    event on Windows, futex or eventfd on Linux), like a socket wake, so once
+    the machine is CPU-bound by many connections (88-97 % busy from 10 clients
+    on, both transports) the advantage per message shrinks. Each connection
+    also maps its own pair of rings.
+  - **Prototype implementation (fixable, partly fixed in round 3).** Queueing
+    beyond the 100-stream limit woke every waiting call per freed slot: this
+    is the 0.3x at 1000 calls on one connection, and is fixed (D5: 145 ms ->
+    4.7 ms p50 at 1000 calls in ringbench, UDS 4.6 ms). Connection setup took
+    110-210 ms, mostly writing the segment file, and dials were serialised
+    (D6: 27 ms per dial; 1000 concurrent dials 16.3 s -> 4.9 s). Each
+    connection still costs about 6 threads and 31 handles per process (a
+    reader thread, a writer, four receive-striper threads); 1000 clients
+    mean 6000 threads per process where UDS needs none. That cost, not the
+    protocol, is the likely reason for parity at 100 and 1000 clients; the
+    shared wait facilities that would remove it are designed, not built
+    (see `../HANDOFF.md`, D6).
 - **The equal arm changes little.** Raising UDS's windows moves UDS mainly at
   64 KiB and above, and by tens of percent (unary 64 KiB c1: UDS 458 µs at
   defaults, 299 µs equalised). Small-message results are the same in both arms.
@@ -114,8 +135,9 @@ handler.
   - **clients**: N clients in one client process, each with its own channel and
     connection and one call in flight; SHM single-stream mode on (its valid use).
     At 100 and 1000 the SHM ring is 1 MiB per direction (at the 64 MiB default,
-    1000 clients would need 128 GiB). Clients connect one at a time before the
-    cell; see transport limitation 3 below.
+    1000 clients would need 128 GiB). At `f8db88f2` clients connected one at a
+    time before the cell; from round 3 they connect all at once and each cell
+    records the connect timings (`connect`).
 - Client and server in separate processes; a fresh server for every cell, and in
   the official harness a fresh client for every repetition.
 - 5 s warmup, 30 s measurement, 3 repetitions, median.
@@ -186,18 +208,21 @@ transport.
   refuse to start with any `SHM_*` variable set.
 - **What remains**, no switch: one `Thread.Yield` per writer idle-to-blocked
   transition on single-stream connections (clients model); .NET's default
-  `ManualResetEventSlim` spin (35) on some waits; and a busy loop in the writer
-  while frames are parked waiting for flow-control credit (rare at a 32 MiB
-  window).
+  `ManualResetEventSlim` spin (35) on some waits. At `f8db88f2` the writer also
+  busy-waited while frames were parked for flow-control credit; fixed in round
+  3 (D7). The full list of spin and polling sources is in
+  `src/Grpc.Net.SharedMemory/ENVIRONMENT_VARIABLES.md`.
 - **Linux spins by default:** the futex path spins 2,000-10,000 iterations before
-  blocking, with no switch other than `SHM_EVENTFD_WAKE=1` on both peers. The
-  "remove the lock-spinning" experiment is therefore a Linux measurement: futex
-  default against eventfd, to run with the Linux results.
+  blocking. From round 3 `SHM_FUTEX_SPIN_ITERATIONS=0` turns it off, and
+  `run_g3_matrix.sh --shm-profile nospin` / `eventfd` measure the no-spin and
+  eventfd configurations as recorded presets.
 
 ## Scaling costs measured along the way
 
-- **Connection setup:** an SHM connection takes about 110-130 ms to establish on
-  Windows (1000 sequentially in 111-131 s), UDS about 1.3 ms.
+- **Connection setup** (at `f8db88f2`): an SHM connection took about 110-130 ms
+  to establish on Windows (1000 sequentially in 111-131 s), UDS about 1.3 ms.
+  Round 3 (D6) brings one dial to ~27 ms, most of the rest being on-access
+  antivirus scans of the two file opens.
 - **Per-connection resources:** about 6 threads and 30 handles in each process.
   Tearing 1000 down takes about 10 s; in 3 of 16 cases a 1000-client UDS cell
   started right after one in the same ringbench process could not complete its
@@ -257,7 +282,12 @@ harness and not the client. ringbench keeps the trace as an opt-in
 
 ## Transport defects and limitations
 
-Fixed in this round, on `fix/shm-flow-control` (based on PR #22's head):
+Round 3 fixed every open defect below (D1-D8 in `../HANDOFF.md`), plus a
+ThreadPool starvation on connection teardown and two connection-setup costs.
+The list is kept as it stood at `f8db88f2`, the commit the data above was
+measured on.
+
+Fixed in round 2, on `fix/shm-flow-control` (based on PR #22's head):
 
 - **Writer shutdown raced inline writers** over the table of parked frames: an
   exception, a corrupted table, or a parked caller blocked forever.
@@ -265,7 +295,7 @@ Fixed in this round, on `fix/shm-flow-control` (based on PR #22's head):
 - A **reservation larger than the window hung** the first call.
 - **Per-send-site routing** could let a stream's terminator overtake its message.
 
-Open — reported, not changed:
+Open at `f8db88f2` (all fixed in round 3):
 
 1. **Server close does not fail in-flight calls:** the client marks the
    connection closed but never completes its streams; calls wait for their
@@ -322,10 +352,21 @@ Kept in place, not to be quoted as current results:
 The same command on Windows (Git Bash) and Linux, from a clean tree:
 
 ```bash
-bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>]
+bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>] [--shm-profile default|nospin|eventfd|frame16k]
 ```
 
-It builds at HEAD (and refuses stale binaries), refuses any `SHM_*` variable,
+**Build on the OS you measure.** The library compiles platform code with
+`#if WINDOWS` / `#if LINUX` from the build machine's OS, so binaries built on
+Windows fail on Linux (`PlatformNotSupportedException` in the readiness wait).
+The script builds at HEAD on the machine it runs on.
+
+`--shm-profile` selects a preset from `benchmark-shm/shm_profiles.json`; every
+file records it as `shm_profile`, and non-default presets write to
+`out/g3/<os>/profile-<name>/`. `frame16k` is outside the SHM/H2-1 profile.
+`--smoke` runs a few-minute check of the same path.
+
+It builds at HEAD (and refuses stale binaries), refuses any `SHM_*` variable
+other than the preset's,
 alternates the arms, resumes an interrupted run, stops if the installed .NET
 runtimes change, and ends with the consistency check. Results go to
 `benchmark-shm/out/g3/<os>/`; about 24 hours on this machine.
