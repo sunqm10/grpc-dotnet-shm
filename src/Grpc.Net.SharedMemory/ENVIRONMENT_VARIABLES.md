@@ -40,7 +40,8 @@ These are read-once-at-load knobs that override otherwise-baked-in defaults. Set
 | Variable | Default | Effect |
 |---|---|---|
 | `SHM_INITIAL_WINDOW` | `33554432` (32 MiB) | **Test and benchmark knob, not a deployment setting** (see below). Initial per-stream HTTP/2 window (= per-stream `InFlow` limit and `WindowUpdateBatchThreshold` denominator). Capped to `int.MaxValue`. Both peers read it from their own environment, nothing is negotiated, so they must agree. |
-| `SHM_WRITER_SPIN_ITERATIONS` | `0` (no spin; capped at `SpinIterationsMax=10000`) | Spin budget for the WriterLoop before falling through to a kernel wait. Positive values trade CPU for tighter ping-pong latency under low-contention bench workloads. Unrelated to the ring's adaptive wait spin (`SpinIterationsDefault`, see *Production default summary*). |
+| `SHM_WRITER_SPIN_ITERATIONS` | `0` (no spin; capped at `SpinIterationsMax=10000`) | Spin budget for the WriterLoop before falling through to a kernel wait. Positive values trade CPU for tighter ping-pong latency under low-contention bench workloads. Unrelated to the ring's adaptive wait spin (`SHM_FUTEX_SPIN_ITERATIONS`). |
+| `SHM_FUTEX_SPIN_ITERATIONS` | unset (= adaptive, 2,000-10,000) | The ring's pre-wait spin: before a ring reader or writer blocks for data or space it polls the ring indices. Only wait primitives that do not opt out spin, which by default is the **Linux futex** wait (eventfd and Windows events never spin; `SHM_WIN_ALLOW_SPIN=1` re-enables it on Windows). Unset: adaptive between `SpinIterationsMin=2000` and `SpinIterationsMax=10000`, starting at 3,000. `0`: no spin, block straight away. `N > 0`: a fixed spin of `N` iterations (capped at 10,000), no adaptation. Invalid or negative values mean unset. |
 | `SHM_RECEIVE_STRIPER` | unset (= enabled) | **Opt-OUT** knob. Set to `0` to disable the per-connection `ReceiveStriper` stripe-thread dispatch (fan-out across N work threads). Default-on because the striper is the only way to keep ~1000+ concurrent streams unblocked when one stream's user code stalls. Disable for single-stream micro-benchmarks where the striper hop is measurable. |
 | `SHM_LPM_ASSERT_LOG` | unset | Path of a file to append `[SHM_LPM_ASSERT] ...` diagnostic lines to. When unset, the assertions still throw + log to stderr; setting a path adds file-based persistence for postmortem analysis. Used to catch the rare "declared=0, payload all-zero" framer corruption signature. |
 | `SHM_DIAG_STRIPER=1` | Enables `ReceiveStriper.GetDiagCounters()` per-stripe enqueue + dispatch counters. Used to verify even fan-out across stripes when investigating tail-latency outliers. |
@@ -70,11 +71,13 @@ a reviewer can compare against TCP/UDS on equal terms.
 > message against the window in one request that could never be granted
 > and hung on the first call; and under `--fair`, unary responses larger
 > than the remaining window lost their tail at concurrency 8 and above.
-> Both are fixed and covered by `FlowControlProfileTests`. One case is
-> still open: `SHM_INITIAL_WINDOW=65535` **without** `SHM_FAIR_MAX_FRAME`
-> makes 8 concurrent unary calls of 64 KiB or more hang, none completing
-> (`FlowControlProfileTests.SmallWindowWithoutFrameCap_ConcurrentUnary`,
-> ignored until fixed). Use the two together or not at all.
+> Both are fixed and covered by `FlowControlProfileTests`. So is a third:
+> `SHM_INITIAL_WINDOW=65535` **without** `SHM_FAIR_MAX_FRAME` let the writer
+> send a DATA frame larger than the window (65,545 bytes), so 8 concurrent
+> 64 KiB unary calls hung or failed with FLOW_CONTROL_ERROR; every DATA
+> frame is now capped at the initial window as well
+> (`FlowControlProfileTests.SmallWindowWithoutFrameCap_ConcurrentUnary`).
+> Even so, set both peers identically.
 >
 > Connection-level FC remains elided in all modes (the ring's
 > `WaitForSpace` provides connection-wide back-pressure).
@@ -88,8 +91,8 @@ With no environment variables set, the transport runs:
 - **Futex-based** wake on Linux (eventfd path is opt-in via
   `SHM_EVENTFD_WAKE`). The futex path **does** spin before blocking: the
   ring's adaptive wait spins 2,000-10,000 iterations
-  (`SpinIterationsDefault` = 3,000 to start), with no switch to turn it
-  off. The eventfd path does not spin.
+  (`SpinIterationsDefault` = 3,000 to start); `SHM_FUTEX_SPIN_ITERATIONS=0`
+  turns it off. The eventfd path does not spin.
 - **Per-stream HTTP/2 flow control active** with a 32 MiB initial
   window (`InFlow` / `TrInFlow` + WU emission at limit/4). Connection-
   level FC remains elided — the ring's `WaitForSpace` provides
@@ -99,6 +102,28 @@ With no environment variables set, the transport runs:
   fairness across many streams).
 - **Pooled deserialization** on the client (peak GC reduction).
 - **`ReceiveStriper` enabled** (opt-out via `SHM_RECEIVE_STRIPER=0`).
+
+## Spin, yield and polling sources
+
+Every place the transport spends CPU instead of blocking, with its switch.
+
+| Where | When it runs | Amount | Switch |
+|---|---|---|---|
+| `ShmRing.WaitForDataAfter` / `WaitForSpace` pre-wait spin | Every ring wait on a primitive that does not opt out: Linux futex by default; Windows only with `SHM_WIN_ALLOW_SPIN=1`; never with eventfd | Adaptive 2,000-10,000 `Thread.SpinWait(1)` | `SHM_FUTEX_SPIN_ITERATIONS` (0 = off, N = fixed); `SHM_EVENTFD_WAKE=1` also removes it |
+| `ShmFrameWriter` WriterLoop Phase 2 | Writer idle, before blocking | 0 by default | `SHM_WRITER_SPIN_ITERATIONS` |
+| `ShmFrameWriter` WriterLoop Phase 2.5 | Writer idle, before blocking, single-stream connections only | One `Thread.Yield()` | none |
+| `ManualResetEventSlim` waits (writer ready signal, per-stream send-quota wake) | Writer idle; a sender out of flow-control window | .NET default `SpinCount` (35) | none |
+| `ShmRing.Close` | Shutdown, while a waiter is inside the wait | `Thread.SpinWait(64)` until it leaves | none (shutdown only) |
+| `ShmStream.Dispose` | Shutdown, while ring operations finish | `SpinWait.SpinOnce()` | none (shutdown only) |
+| `ShmFrameWriter.TryCloseLease` | Shutdown, while an inline writer holds the lease | `Thread.Sleep(1)` polling, bounded | none (shutdown only) |
+| Control exchange lock (`<control>.lock`) | Dial, while another client exchanges | 5 ms poll (gRFC behaviour) | none (connect only) |
+| Control-ring handshake reads, segment readiness without a futex/event | Dial / accept | `Task.Delay(1)` polling | none (connect only) |
+| Linux eventfd waker close, fd-pass socket connect | Teardown / connect | `Thread.Sleep(1)` / `Thread.Sleep(5)` | none (connect/teardown only) |
+
+The writer no longer busy-waits while frames are parked for flow control: it
+blocks until a WINDOW_UPDATE, a quota refund, a cancelled caller or a
+removed stream can release one (`WriterParkedFrameTests`). Before, it spun a
+core for as long as the peer withheld its window.
 
 If a benchmark or smoke run misbehaves, the first thing to check is
 whether any of the above variables are leaking in from the shell — many

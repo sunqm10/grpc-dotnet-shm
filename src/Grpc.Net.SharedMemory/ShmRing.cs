@@ -126,9 +126,11 @@ public sealed class ShmRing : IDisposable
 
     internal static long GetSignalDataCountForTest() => Volatile.Read(ref s_signalDataCount);
 
-    // Adaptive spin state
+    // Adaptive spin state. SHM_FUTEX_SPIN_ITERATIONS=N>0 fixes both cutoffs
+    // at N (no adaptation); =0 disables the spin (see ApplySpinPolicy).
     private int _dataSpinCutoff = ShmConstants.SpinIterationsDefault;
     private int _spaceSpinCutoff = ShmConstants.SpinIterationsDefault;
+    private bool _adaptiveSpin = true;
 
     // Batch write: suppress OS-level data signals until EndBatchWrite.
     // DataSeq is still incremented per-frame so spin waiters see updates.
@@ -169,7 +171,7 @@ public sealed class ShmRing : IDisposable
         _capMask = capacity - 1;
         _sync = sync;
         _isOwner = isOwner;
-        _skipSpinWait = sync?.SkipSpinWait ?? false;
+        ApplySpinPolicy(sync, ShmConstants.RingSpinIterationsOverride);
 
         // Initialize pending read index from current shared read index
         ref var header = ref GetHeader();
@@ -193,9 +195,34 @@ public sealed class ShmRing : IDisposable
     internal void ReplaceSync(IRingSync? newSync)
     {
         var old = Interlocked.Exchange(ref _sync, newSync);
-        _skipSpinWait = newSync?.SkipSpinWait ?? false;
+        ApplySpinPolicy(newSync, ShmConstants.RingSpinIterationsOverride);
         old?.Dispose();
     }
+
+    /// <summary>
+    /// Pre-wait spin for <paramref name="sync"/> under the
+    /// <c>SHM_FUTEX_SPIN_ITERATIONS</c> override (-1 = adaptive default,
+    /// 0 = no spin, N = fixed N iterations).
+    /// </summary>
+    internal void ApplySpinPolicy(IRingSync? sync, int spinOverride)
+    {
+        var skip = sync?.SkipSpinWait ?? false;
+        if (spinOverride == 0)
+        {
+            skip = true;
+        }
+        else if (spinOverride > 0)
+        {
+            _adaptiveSpin = false;
+            Volatile.Write(ref _dataSpinCutoff, spinOverride);
+            Volatile.Write(ref _spaceSpinCutoff, spinOverride);
+        }
+        _skipSpinWait = skip;
+    }
+
+    /// <summary>Spin state, for tests: (skipped, adaptive, data cutoff, space cutoff).</summary>
+    internal (bool Skip, bool Adaptive, int DataCutoff, int SpaceCutoff) SpinPolicyForTest =>
+        (_skipSpinWait, _adaptiveSpin, Volatile.Read(ref _dataSpinCutoff), Volatile.Read(ref _spaceSpinCutoff));
 
     /// <summary>
     /// Gets the ring buffer capacity.
@@ -1553,7 +1580,7 @@ public sealed class ShmRing : IDisposable
                 {
                     // Success - adapt spin limit: maintain or raise when we
                     // waited longer than 75% of the limit.
-                    if (i > 0)
+                    if (i > 0 && _adaptiveSpin)
                     {
                         var newCutoff = i > (spinLimit * 3 / 4)
                             ? Math.Min(ShmConstants.SpinIterationsMax, spinLimit + spinLimit / 8)
@@ -1572,8 +1599,11 @@ public sealed class ShmRing : IDisposable
             }
 
             // Spin failed - adapt downward and fall back to blocking
-            var reducedCutoff = (7 * spinLimit + ShmConstants.SpinIterationsMin) / 8;
-            Volatile.Write(ref _spaceSpinCutoff, Math.Max(ShmConstants.SpinIterationsMin, reducedCutoff));
+            if (_adaptiveSpin)
+            {
+                var reducedCutoff = (7 * spinLimit + ShmConstants.SpinIterationsMin) / 8;
+                Volatile.Write(ref _spaceSpinCutoff, Math.Max(ShmConstants.SpinIterationsMin, reducedCutoff));
+            }
         }
 
         if (header.Closed != 0 || _localClosed)
@@ -1723,7 +1753,7 @@ public sealed class ShmRing : IDisposable
                     // spin window, keep the cutoff at least at the current level.
                     // Previous formula (7*limit + i*2)/8 would reduce the cutoff
                     // when i < 3*limit/8, causing unnecessary kernel waits.
-                    if (i > 0)
+                    if (i > 0 && _adaptiveSpin)
                     {
                         // Maintain current cutoff or raise slightly if we waited
                         // longer than 75% of the limit.
@@ -1744,8 +1774,11 @@ public sealed class ShmRing : IDisposable
             }
 
             // Spin failed - adapt downward and fall back to blocking
-            var reducedCutoff = (7 * _dataSpinCutoff + ShmConstants.SpinIterationsMin) / 8;
-            Volatile.Write(ref _dataSpinCutoff, Math.Max(ShmConstants.SpinIterationsMin, reducedCutoff));
+            if (_adaptiveSpin)
+            {
+                var reducedCutoff = (7 * _dataSpinCutoff + ShmConstants.SpinIterationsMin) / 8;
+                Volatile.Write(ref _dataSpinCutoff, Math.Max(ShmConstants.SpinIterationsMin, reducedCutoff));
+            }
         }
 
         if (header.Closed != 0 || _localClosed)
