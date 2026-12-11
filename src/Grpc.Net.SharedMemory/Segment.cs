@@ -1025,6 +1025,28 @@ public sealed partial class Segment : IDisposable
     {
 #if WINDOWS
         var flagPtr = _memoryManager.GetUInt32Pointer(offset);
+        if (offset == ClientReadyOffset)
+        {
+            // The client is another process. WaitOnAddress / WakeByAddress only
+            // work within one process, so the loop below could not be woken by
+            // the client and slept its full 100 ms on every connection - the bulk
+            // of the ~110 ms Windows connection setup, and with accepts serial,
+            // N concurrent dials took N x 100 ms. The client already sets the
+            // named event Local\grpc_shm_<segment>_clientReady after setting the
+            // flag (it is what a Go server waits on), so wait on that. Creating it
+            // here and THEN checking the flag cannot lose a wake: if the client
+            // signalled before the event existed, its flag store is already
+            // visible. The 100 ms timeout stays as a backstop.
+            using var clientReady = new EventWaitHandle(false, EventResetMode.ManualReset,
+                $"Local\\grpc_shm_{Name}_clientReady");
+            var handles = new WaitHandle[] { clientReady, cancellationToken.WaitHandle };
+            while (Volatile.Read(ref *flagPtr) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                WaitHandle.WaitAny(handles, 100);
+            }
+            return;
+        }
         while (Volatile.Read(ref *flagPtr) == 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
