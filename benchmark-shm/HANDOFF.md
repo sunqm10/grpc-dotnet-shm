@@ -10,7 +10,7 @@ on the final commit together with Linux.
 
 | Branch | HEAD | Base | Contents |
 |---|---|---|---|
-| `fix/shm-flow-control` | see `git log` | `08954dc1` (PR #22 head) | `src/` and `test/` only: transport fixes and tests |
+| `fix/shm-flow-control` | `7bd18ad5` | `08954dc1` (PR #22 head) | `src/` and `test/` only: transport fixes and tests |
 | `bench/grfc-g3` | see `git log` | `08954dc1` | the same transport commits plus benchmark tools, results, docs |
 
 `src/` and `test/` are byte-identical between the two branches (checked after
@@ -336,7 +336,27 @@ run. The default is **not changed** in this round.
 
 ## Smoke (H3)
 
-PLACEHOLDER
+Windows, `run_g3_matrix.sh --dotnet <private SDK> --shm-profile <p> --smoke`
+at `3cd89ed9`, clean tree: for each preset both suites, both arms, both
+models, unary and streaming, the preset's first payload, c1 and c10, 1 s
+warmup, 2 s, 1 repetition (not data). Output in `out/g3-smoke/windows/`
+(not committed).
+
+| Preset | Files | Cells per file | Skipped | `shm_profile` | `connect` in every run | check_consistency |
+|---|---|---|---|---|---|---|
+| default | 4 | 16 | 0 | `default`, `{}`, in profile | yes | ringbench 0, official 0 flagged |
+| nospin | 4 | 16 | 0 | `nospin`, `SHM_FUTEX_SPIN_ITERATIONS=0`, in profile | yes | ringbench 0, official 0 (first attempt: 1 UDS c1 pair at 0.78 in a 2 s run; re-run clean) |
+| frame16k | 4 | 16 | 0 | `frame16k`, `SHM_FAIR_MAX_FRAME=16384`, **outside** the profile (script prints a NOTE) | yes | ringbench 0, official 0 |
+| eventfd | — | — | — | refused on Windows: "SHM profile eventfd runs on linux only" | — | — |
+
+All files: `complete: true`, `dirty: false`, every run has workload,
+transport, payload, concurrency, arm, model, connections, latency, machine
+CPU, `http2` and `connect`. Refusals checked: a stray `SHM_*` variable under a
+preset (ringbench), a preset variable with another value (ringbench), a
+foreign variable plus a missing preset variable (official harness), and any
+`SHM_*` variable in the caller's environment (`run_g3_matrix.sh`) are all
+refused with the reason. The eventfd preset was exercised on Linux (WSL2)
+by the D7 runs above, with `shm_profile` recorded.
 
 ## For the final run
 
