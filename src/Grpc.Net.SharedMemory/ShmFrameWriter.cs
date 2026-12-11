@@ -276,12 +276,7 @@ internal sealed class ShmFrameWriter : IDisposable
     /// </remarks>
     private static int ComputeSingleFrameThreshold(int ringCapacity)
     {
-        var t = Math.Max(1, ringCapacity / 3);
-        if (t > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            t = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        if (ShmConstants.FairMaxFramePayload < t)
-            t = ShmConstants.FairMaxFramePayload;
-        return t;
+        return Math.Min(Math.Max(1, ringCapacity / 3), ShmConstants.MaxDataFramePayload);
     }
 
     /// <summary>
@@ -307,12 +302,7 @@ internal sealed class ShmFrameWriter : IDisposable
     /// </remarks>
     private static int ComputeCoalesceSafeThreshold(int ringCapacity)
     {
-        var t = Math.Max(1, ringCapacity / 8);
-        if (t > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            t = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        if (ShmConstants.FairMaxFramePayload < t)
-            t = ShmConstants.FairMaxFramePayload;
-        return t;
+        return Math.Min(Math.Max(1, ringCapacity / 8), ShmConstants.MaxDataFramePayload);
     }
 
     /// <summary>
@@ -365,10 +355,7 @@ internal sealed class ShmFrameWriter : IDisposable
     /// </summary>
     private static int ComputeMultiFrameCoalesceThreshold(int ringCapacity)
     {
-        var t = Math.Max(1, ringCapacity / 8);
-        if (t > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            t = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        return t;
+        return Math.Min(Math.Max(1, ringCapacity / 8), ShmConstants.MaxDataFramePayload);
     }
 
     /// <summary>
@@ -1437,16 +1424,10 @@ internal sealed class ShmFrameWriter : IDisposable
         var extraFlags = (byte)(entry.Flags & ~MessageFlags.More);
 
         var ringCap = (int)_ring.Capacity;
-        var maxFramePayload = Math.Max(1, ringCap / 3);
-        if (maxFramePayload > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            maxFramePayload = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        if (ShmConstants.FairMaxFramePayload < maxFramePayload)
-            maxFramePayload = ShmConstants.FairMaxFramePayload;
         // A chunk larger than the send window can never be reserved, so the
-        // message would stay parked forever. Chunk to the window instead
-        // (RFC 9113 section 6.9.1).
-        if (ShmConstants.InitialWindowSize > 0 && maxFramePayload > ShmConstants.InitialWindowSize)
-            maxFramePayload = ShmConstants.InitialWindowSize;
+        // message would stay parked forever; MaxDataFramePayload includes the
+        // window (RFC 9113 section 6.9.1).
+        var maxFramePayload = Math.Min(Math.Max(1, ringCap / 3), ShmConstants.MaxDataFramePayload);
 
         var offset = startOffset;
         while (offset < totalLen)
@@ -1511,11 +1492,8 @@ internal sealed class ShmFrameWriter : IDisposable
         var extraFlags = (byte)(entry.Flags & ~MessageFlags.More);
 
         var ringCap = (int)_ring.Capacity;
-        var maxFramePayload = Math.Max(1, ringCap / 3);
-        if (maxFramePayload > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            maxFramePayload = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        if (ShmConstants.FairMaxFramePayload < maxFramePayload)
-            maxFramePayload = ShmConstants.FairMaxFramePayload;
+        // Even without quota, no frame may exceed the receiver's window.
+        var maxFramePayload = Math.Min(Math.Max(1, ringCap / 3), ShmConstants.MaxDataFramePayload);
 
         var offset = startOffset;
         while (offset < totalLen)
@@ -2175,11 +2153,7 @@ internal sealed class ShmFrameWriter : IDisposable
         var singleFrameThreshold = ComputeSingleFrameThreshold(cap);
         // Multi-frame chunk size: cap/8 for deeper pipeline (~8 chunks in-flight).
         // More reader/writer overlap reduces WaitForSpace stalls on large messages.
-        var chunkSize = Math.Max(1, cap / 8);
-        if (chunkSize > Wire.Http2FrameHeader.MaxAllowedPayloadLength)
-            chunkSize = Wire.Http2FrameHeader.MaxAllowedPayloadLength;
-        if (ShmConstants.FairMaxFramePayload < chunkSize)
-            chunkSize = ShmConstants.FairMaxFramePayload;
+        var chunkSize = Math.Min(Math.Max(1, cap / 8), ShmConstants.MaxDataFramePayload);
 
         // No single reservation may exceed the per-stream send window.
         //
@@ -2193,17 +2167,10 @@ internal sealed class ShmFrameWriter : IDisposable
         //
         // RFC 9113 section 6.9.1 requires a sender to split a message into
         // DATA frames no larger than the available window; both the
-        // single-frame and the chunked path have to honour that ceiling.
-        // Only applies when flow control is active (fairStream != null).
-        if (fairStream != null)
-        {
-            var windowCeiling = ShmConstants.InitialWindowSize;
-            if (windowCeiling > 0)
-            {
-                if (singleFrameThreshold > windowCeiling) singleFrameThreshold = windowCeiling;
-                if (chunkSize > windowCeiling) chunkSize = windowCeiling;
-            }
-        }
+        // single-frame and the chunked path honour that ceiling through
+        // ShmConstants.MaxDataFramePayload, whether or not this write tracks
+        // quota (a frame above the receiver's window is a FLOW_CONTROL_ERROR
+        // regardless).
 
         // The MESSAGE frame payload includes a 5-byte gRPC length-prefix
         // header (compression flag + big-endian uint32 length) followed by
