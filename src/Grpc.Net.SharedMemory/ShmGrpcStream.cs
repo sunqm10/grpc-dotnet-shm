@@ -642,6 +642,8 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
             if (Interlocked.CompareExchange(ref _sendQuota, desired, current) == current)
             {
                 _sendQuotaWake.Set();
+                // A frame parked in the writer may fit now.
+                _connection.FrameWriter?.NotifyDeferredMayProceed();
                 return;
             }
         }
