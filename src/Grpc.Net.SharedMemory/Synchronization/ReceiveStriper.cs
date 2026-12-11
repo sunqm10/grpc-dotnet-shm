@@ -233,18 +233,25 @@ internal sealed class ReceiveStriper : IDisposable
             // Per-stripe SPSC channel. SingleWriter=true because the
             // SHM reader Thread is the sole producer for every stripe;
             // SingleReader=true because this stripe's Thread is the
-            // sole consumer. AllowSynchronousContinuations is OFF on
-            // THIS channel because the stripe Thread is a dedicated
-            // long-running consumer and we don't want a producer-side
-            // Enqueue to ever inline-run dispatch logic on the reader
-            // Thread. The synchronous-continuations win lives on the
-            // PER-STREAM channel one hop downstream (see ShmGrpcStream
-            // ctor).
+            // sole consumer.
+            //
+            // AllowSynchronousContinuations is ON. The only continuation on
+            // this channel is the one WaitForRead's AsTask() registers to
+            // complete the Task the stripe Thread is blocked on, so running
+            // it inline on the producer only wakes the stripe Thread; the
+            // dispatch logic still runs on the stripe Thread. With it OFF,
+            // every wake of a blocked stripe Thread had to hop through the
+            // ThreadPool first - an extra hop per wake, and a stall whenever
+            // the pool is busy. Worst case it deadlocked against the pool:
+            // disposing many connections parks pool threads in
+            // Stripe.Dispose's Join, while the stripe Threads they wait for
+            // can only be woken by a pool thread. Disposing a server with 32
+            // connections starved the pool for seconds (90+ queued items).
             _queue = Channel.CreateUnbounded<QueuedFrame>(new UnboundedChannelOptions
             {
                 SingleReader = true,
                 SingleWriter = true,
-                AllowSynchronousContinuations = false,
+                AllowSynchronousContinuations = true,
             });
 
             _thread = new Thread(Run)
