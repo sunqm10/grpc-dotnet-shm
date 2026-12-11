@@ -45,11 +45,13 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     // fast path. Updated under _syncObj when connections are added/removed.
     private volatile ShmPooledConnection? _cachedFirstConnection;
 
-    // Signal for waiters: instead of accumulating SemaphoreSlim permits (which
-    // causes spin-loops on false wakeups), we use a TaskCompletionSource that
-    // gets replaced on each signal. Waiters observe the current TCS and await
-    // it; signalers complete the current TCS and install a fresh one.
-    private TaskCompletionSource _streamAvailableTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Callers waiting for a stream slot, oldest first (guarded by _syncObj).
+    // A freed slot wakes ONE waiter, the oldest. Waking every waiter per freed
+    // slot (as before) made each completion at concurrency 1000 resume ~900
+    // continuations that raced for one slot, most of them failing CreateStream
+    // with an exception: queueing beyond MaxConcurrentStreams cost ~3x UDS.
+    // Pool-wide events (draining, closed, dispose) still wake everyone.
+    private readonly LinkedList<TaskCompletionSource<bool>> _slotWaiters = new();
 
     // Tracks how many callers are blocked in GetConnectionSlowAsync waiting for
     // a stream slot. When zero, SignalStreamAvailable can skip the lock+TCS
@@ -151,6 +153,14 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
             return false;
         }
 
+        // Callers already queued for a stream slot go first (FIFO, as
+        // SocketsHttpHandler queues requests beyond its stream limit).
+        if (Volatile.Read(ref _waiterCount) != 0)
+        {
+            connection = null;
+            return false;
+        }
+
         // Lock-free fast path: cached first connection.
         var cached = _cachedFirstConnection;
         if (cached != null && cached.IsAvailable)
@@ -177,6 +187,12 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     public ValueTask<ShmPooledConnection> GetConnectionAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        // Callers already queued for a stream slot go first.
+        if (Volatile.Read(ref _waiterCount) != 0)
+        {
+            return new ValueTask<ShmPooledConnection>(GetConnectionSlowAsync(cancellationToken));
+        }
 
         // Lock-free fast path: if the cached first connection has capacity,
         // return it immediately. No lock, no list scan, no allocation.
@@ -254,96 +270,121 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         var ct = linkedCts.Token;
 
-        while (true)
+        // True while this caller holds a wake for a freed slot it has not
+        // used: if it leaves without taking a slot, the wake passes on.
+        var holdsWake = false;
+        var requeueAtFront = false;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-            // Re-check after potential wait.
-            var conn = TryGetAvailableConnection();
-            if (conn != null)
+            while (true)
             {
-                return conn;
-            }
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-            // Determine if we can create a new connection.
-            bool canCreate;
-            lock (_syncObj)
-            {
-                // Remove any closed connections while we're here.
-                PurgeClosedConnectionsLocked();
-
-                var activeCount = _connections.Count;
-
-                if (_options.MaxConnectionCount > 0 && activeCount >= _options.MaxConnectionCount)
+                // Re-check after potential wait. A free slot belongs to the
+                // caller woken for it; others queue behind earlier waiters.
+                var conn = holdsWake || Volatile.Read(ref _waiterCount) == 0 ? TryGetAvailableConnection() : null;
+                if (conn != null)
                 {
-                    // At capacity limit.
-                    canCreate = false;
-                }
-                else
-                {
-                    canCreate = true;
-                }
-            }
-
-            if (canCreate)
-            {
-                var newConn = await CreateConnectionAsync(ct).ConfigureAwait(false);
-                if (newConn != null)
-                {
-                    return newConn;
+                    holdsWake = false;
+                    return conn;
                 }
 
-                // Another thread may have created a connection; retry selection.
-                continue;
-            }
-
-            // All connections are full and we can't create more — wait for a stream slot.
-            // Capture the current TCS *before* re-checking, then await it.
-            // This avoids the SemaphoreSlim permit-accumulation problem: we only
-            // wait once per signal, and each signal wakes all current waiters.
-            //
-            // IMPORTANT: increment _waiterCount BEFORE capturing the TCS task so
-            // that SignalStreamAvailable sees the waiter even if a stream completes
-            // between the increment and the lock acquisition.
-            Interlocked.Increment(ref _waiterCount);
-            try
-            {
-                Task waitTask;
+                // Determine if we can create a new connection.
+                bool canCreate;
                 lock (_syncObj)
                 {
-                    // Re-check disposed under lock after registering as a waiter.
-                    // This closes the race where DisposeAsync sets _disposed=1 and
-                    // calls SignalStreamAvailable (which sees _waiterCount==0 and
-                    // returns) between our disposed check at the top of the loop
-                    // and the Increment above.
-                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                    // Remove any closed connections while we're here.
+                    PurgeClosedConnectionsLocked();
 
-                    // Final check under lock to avoid missed-wakeup race.
-                    var lastChance = TryGetAvailableConnectionLocked();
-                    if (lastChance != null)
-                    {
-                        return lastChance;
-                    }
-                    waitTask = _streamAvailableTcs.Task;
+                    var activeCount = _connections.Count;
+                    canCreate = !(_options.MaxConnectionCount > 0 && activeCount >= _options.MaxConnectionCount);
                 }
 
-                await waitTask.WaitAsync(ct).ConfigureAwait(false);
+                if (canCreate)
+                {
+                    var newConn = await CreateConnectionAsync(ct).ConfigureAwait(false);
+                    if (newConn != null)
+                    {
+                        return newConn;
+                    }
+
+                    // Another thread may have created a connection; retry selection.
+                    continue;
+                }
+
+                // All connections are full and we can't create more — wait for a stream slot.
+                //
+                // IMPORTANT: increment _waiterCount BEFORE enqueueing so that
+                // SignalStreamAvailable sees the waiter even if a stream completes
+                // between the increment and the lock acquisition.
+                Interlocked.Increment(ref _waiterCount);
+                var waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                LinkedListNode<TaskCompletionSource<bool>>? node = null;
+                try
+                {
+                    lock (_syncObj)
+                    {
+                        // Re-check disposed under lock after registering as a waiter.
+                        // This closes the race where DisposeAsync sets _disposed=1 and
+                        // calls SignalStreamAvailable (which sees _waiterCount==0 and
+                        // returns) between our disposed check at the top of the loop
+                        // and the Increment above.
+                        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+                        // Final check under lock to avoid missed-wakeup race
+                        // (unless earlier waiters are queued for that slot).
+                        var lastChance = _slotWaiters.Count == 0 ? TryGetAvailableConnectionLocked() : null;
+                        if (lastChance != null)
+                        {
+                            holdsWake = false;
+                            return lastChance;
+                        }
+
+                        // No free slot for us: a wake this caller held lost
+                        // its slot to a racing caller. Such a caller keeps its
+                        // place at the front of the queue.
+                        holdsWake = false;
+                        node = requeueAtFront ? _slotWaiters.AddFirst(waiter) : _slotWaiters.AddLast(waiter);
+                    }
+
+                    using (ct.UnsafeRegister(static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(), waiter))
+                    {
+                        holdsWake = await waiter.Task.ConfigureAwait(false);
+                    }
+                    requeueAtFront = true;
+                }
+                finally
+                {
+                    if (node?.List != null)
+                    {
+                        lock (_syncObj)
+                        {
+                            if (node.List != null)
+                                _slotWaiters.Remove(node);
+                        }
+                    }
+                    Interlocked.Decrement(ref _waiterCount);
+                }
             }
-            catch (ObjectDisposedException)
-            {
-                throw new ObjectDisposedException(nameof(ShmConnectionPool));
-            }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException(
-                    $"Timed out after {_options.ConnectTimeout.TotalSeconds:F0}s waiting for an available " +
-                    $"shared memory connection stream slot. All {ConnectionCount} connection(s) are at capacity.");
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _waiterCount);
-            }
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(ShmConnectionPool));
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Timed out after {_options.ConnectTimeout.TotalSeconds:F0}s waiting for an available " +
+                $"shared memory connection stream slot. All {ConnectionCount} connection(s) are at capacity.");
+        }
+        finally
+        {
+            // Woken for a freed slot but leaving without it (cancelled, timed
+            // out, disposed, or a new connection instead): pass the wake on,
+            // or the slot would sit free while the next waiter sleeps.
+            if (holdsWake)
+                SignalStreamAvailable();
         }
     }
 
@@ -377,7 +418,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
             {
                 if (_options.MaxConnectionCount > 0 && _connections.Count >= _options.MaxConnectionCount)
                 {
-                    return null; // Caller will wait on _streamAvailableTcs.
+                    return null; // Caller will wait for a stream slot.
                 }
             }
 
@@ -494,7 +535,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     /// </summary>
     internal void OnConnectionDraining(ShmPooledConnection connection)
     {
-        SignalStreamAvailable();
+        SignalStreamAvailable(wakeAll: true);
     }
 
     /// <summary>
@@ -511,38 +552,42 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         }
 
         Interlocked.Increment(ref _connectionsClosed);
-        SignalStreamAvailable();
+        SignalStreamAvailable(wakeAll: true);
 
         // Track the dispose task so DisposeAsync can await it.
         TrackDisposeAsync(connection, nameof(OnConnectionClosed));
     }
 
     /// <summary>
-    /// Completes the current <see cref="_streamAvailableTcs"/> (waking all current waiters)
-    /// and installs a fresh one for future waiters.
+    /// Wakes the oldest caller waiting for a stream slot, or with
+    /// <paramref name="wakeAll"/> every waiter (for pool-wide changes: a
+    /// connection draining or closing, the pool disposing).
     /// <para>
     /// Optimized: when no callers are blocked in <see cref="GetConnectionSlowAsync"/>
-    /// (i.e. <c>_waiterCount == 0</c>), the lock, TCS allocation, and completion
-    /// are skipped entirely. This eliminates the main per-request overhead at low
-    /// concurrency where stream slots are always available.
+    /// (i.e. <c>_waiterCount == 0</c>), the lock is skipped entirely. This
+    /// eliminates the main per-request overhead at low concurrency where
+    /// stream slots are always available.
     /// </para>
     /// </summary>
-    private void SignalStreamAvailable()
+    private void SignalStreamAvailable(bool wakeAll = false)
     {
-        // Fast exit: nobody is waiting — skip lock + TCS allocation.
+        // Fast exit: nobody is waiting.
         if (Volatile.Read(ref _waiterCount) == 0)
         {
             return;
         }
 
-        TaskCompletionSource oldTcs;
         lock (_syncObj)
         {
-            oldTcs = _streamAvailableTcs;
-            _streamAvailableTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Continuations run asynchronously, so completing under the lock is
+            // cheap. Skip waiters that already left (cancelled).
+            while (_slotWaiters.First is { } first)
+            {
+                _slotWaiters.RemoveFirst();
+                if (first.Value.TrySetResult(true) && !wakeAll)
+                    break;
+            }
         }
-
-        oldTcs.TrySetResult();
     }
 
     /// <summary>
@@ -649,7 +694,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         _factoryCts.Cancel();
 
         // Signal all waiters so they see _disposed and exit.
-        SignalStreamAvailable();
+        SignalStreamAvailable(wakeAll: true);
 
         // Stop cleanup timer.
         if (_cleanupTimer != null)

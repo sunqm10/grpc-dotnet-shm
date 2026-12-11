@@ -53,7 +53,29 @@ public class StreamLimitTests
     }
 
     /// <summary>
-    /// Deterministic form of the race above: the server's finished stream
+    /// 400 concurrent calls on one connection with 100 stream slots: 300
+    /// queue. A freed slot must wake one queued caller, not all of them. When
+    /// every waiter woke per freed slot, ~300 callers raced for one slot and
+    /// all but one threw and retried: queueing cost about 3x UDS at
+    /// concurrency 1000.
+    /// </summary>
+    [Test]
+    [CancelAfter(60_000)]
+    public void QueueBeyondTheStreamLimit_WakesOneWaiterPerFreedSlot()
+    {
+        var output = FlowControlProfileTests.RunScenario("concurrent-unary", env: new(),
+            "--concurrency", "400", "--payload", "1", "--seconds", "3",
+            "--max-connections", "1", "--min-calls", "1000");
+        var m = System.Text.RegularExpressions.Regex.Match(output, @"OK calls=(\d+) capacityRetries=(\d+)");
+        Assert.That(m.Success, Is.True, output);
+        long calls = long.Parse(m.Groups[1].Value), retries = long.Parse(m.Groups[2].Value);
+        Assert.That(retries, Is.LessThan(calls / 10),
+            $"{retries} stream-slot races for {calls} calls: freed slots wake every queued caller.");
+    }
+
+    /// <summary>
+    /// Deterministic form of the race in
+    /// <see cref="ConcurrencyAtTheStreamLimit_OnOneConnection_NoCallFails"/>: the server's finished stream
     /// object is still alive (as it is for a moment after sending trailers),
     /// and the client opens its next stream the moment it reads the trailers.
     /// The server must already have freed the slot.

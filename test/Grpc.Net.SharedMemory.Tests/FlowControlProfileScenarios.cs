@@ -297,6 +297,15 @@ public static class FlowControlProfileScenarios
         using var _c = channel;
         var invoker = channel.CreateCallInvoker();
 
+        // Stream-slot races: a caller handed a connection that had no free
+        // slot after all (thrown and retried inside the client).
+        long capacityRetries = 0;
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (e.Exception is ShmStreamCapacityExceededException)
+                Interlocked.Increment(ref capacityRetries);
+        };
+
         var stop = Stopwatch.StartNew();
         long calls = 0;
         string? failure = null;
@@ -346,7 +355,7 @@ public static class FlowControlProfileScenarios
             Console.WriteLine($"FAIL only {calls} calls completed, expected at least {minCalls}");
             return ExitFailed;
         }
-        Console.WriteLine($"OK calls={calls}");
+        Console.WriteLine($"OK calls={calls} capacityRetries={Interlocked.Read(ref capacityRetries)}");
         return ExitOk;
     }
 
