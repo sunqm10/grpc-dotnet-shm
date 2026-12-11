@@ -1658,17 +1658,20 @@ internal static partial class Http2Codec
         CopyFromReservationSlice(payloadReservation, 0, pooled.AsSpan(0, payloadLen));
         ring.CommitReadRaw(baseCommitReadIdx, Http2FrameHeader.Size + payloadLen);
 
-        // Internal GoAway payload is just a UTF-8 debug string. Skip the 8-byte header.
+        // Internal GoAway payload: 4-byte Last-Stream-ID, then the UTF-8 debug
+        // data. The 4-byte error code between them on the wire is dropped.
         var debugLen = payloadLen - 8;
-        var debugBuf = ArrayPool<byte>.Shared.Rent(debugLen == 0 ? 1 : debugLen);
+        var internalLen = 4 + debugLen;
+        var internalBuf = ArrayPool<byte>.Shared.Rent(internalLen);
+        Array.Copy(pooled, 0, internalBuf, 0, 4);
         if (debugLen > 0)
         {
-            Array.Copy(pooled, 8, debugBuf, 0, debugLen);
+            Array.Copy(pooled, 8, internalBuf, 4, debugLen);
         }
         ArrayPool<byte>.Shared.Return(pooled);
 
-        var hdr = new FrameHeader(FrameType.GoAway, 0, (uint)debugLen, 0);
-        return (hdr, FramePayload.FromPooled(debugBuf, debugLen));
+        var hdr = new FrameHeader(FrameType.GoAway, 0, (uint)internalLen, 0);
+        return (hdr, FramePayload.FromPooled(internalBuf, internalLen));
     }
 
     private static (FrameHeader Header, FramePayload Payload) ReadWindowUpdateFrame(

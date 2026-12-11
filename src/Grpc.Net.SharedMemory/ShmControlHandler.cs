@@ -183,6 +183,18 @@ public sealed class ShmControlHandler : HttpMessageHandler
             await stream.CancelAsync().ConfigureAwait(false);
             throw new OperationCanceledException(cancellationToken);
         }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex is not ShmConnectionLostException
+            && (ex is RingClosedException
+                || ((ex is ObjectDisposedException or InvalidOperationException) && stream.Connection.IsClosed)))
+        {
+            // The connection went away (or was closed and disposed) while this
+            // call was starting. That is a lost connection, which gRPC reports
+            // as Unavailable - not the Internal an ObjectDisposedException would
+            // map to. Whether the server saw the request is not known.
+            await stream.CancelAsync().ConfigureAwait(false);
+            throw new ShmConnectionLostException(
+                "The shared memory connection closed while the call was starting.", unprocessed: false, ex);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await stream.CancelAsync().ConfigureAwait(false);
@@ -416,7 +428,15 @@ public sealed class ShmControlHandler : HttpMessageHandler
         }
         catch (FileNotFoundException)
         {
-            throw new InvalidOperationException($"Server not listening on segment '{_baseName}'. Control segment '{ctlName}' not found.");
+            throw new ShmEndpointUnavailableException($"Server not listening on segment '{_baseName}'. Control segment '{ctlName}' not found.");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // Windows: the control file is being deleted (the server is shutting
+            // down), or this process lacks access to the endpoint.
+            throw new ShmEndpointUnavailableException(
+                $"Cannot open the control segment of '{_baseName}': access denied. " +
+                "The server may be shutting down, or this process lacks access to the endpoint.", ex);
         }
 
         Synchronization.ControlExchangeLock? exchangeLock = null;
@@ -564,6 +584,22 @@ public sealed class ShmControlHandler : HttpMessageHandler
             // an earlier dialer that beat us to Ring B reads.
             throw new InvalidOperationException(
                 $"No matching connect response after {maxStaleResponses + 1} attempts (stale-skip budget exhausted).");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // On Windows a segment file that is being deleted (the server is
+            // shutting down) cannot be opened: "access denied". A genuine
+            // permission problem also lands here; the message says both.
+            throw new ShmEndpointUnavailableException(
+                $"Cannot open the shared memory segment for '{_baseName}': access denied. " +
+                "The server may be shutting down, or this process lacks access to the endpoint.", ex);
+        }
+        catch (RingClosedException ex)
+        {
+            // The listener closed its control segment while we were connecting:
+            // the server is going away. gRPC reports that as Unavailable.
+            throw new ShmEndpointUnavailableException(
+                $"The server on segment '{_baseName}' closed its endpoint while the connection was being established.", ex);
         }
         finally
         {

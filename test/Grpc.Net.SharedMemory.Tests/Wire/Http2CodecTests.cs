@@ -199,8 +199,27 @@ public class Http2CodecTests
         try
         {
             Assert.That(h.Type, Is.EqualTo(FrameType.GoAway));
-            var msg = System.Text.Encoding.UTF8.GetString(p.Memory.Span);
+            var (lastStreamId, msg) = ShmConnection.DecodeGoAwayPayload(p.Memory.Span);
             Assert.That(msg, Is.EqualTo("shutting down"));
+            Assert.That(lastStreamId, Is.EqualTo(0u));
+        }
+        finally { p.Release(); }
+    }
+
+    [Test]
+    public void GoAway_RoundTrip_PreservesLastStreamId()
+    {
+        // RFC 7540 6.8: the Last-Stream-ID is the first 4 bytes of the GOAWAY
+        // payload; it tells the peer which streams were never started.
+        using var ring = CreateRing();
+        FrameProtocol.WriteGoAway(ring, flags: 0, debugMessage: "bye", lastStreamId: 37);
+        var (h, p) = FrameProtocol.ReadFramePayload(ring);
+        try
+        {
+            Assert.That(h.Type, Is.EqualTo(FrameType.GoAway));
+            var (lastStreamId, msg) = ShmConnection.DecodeGoAwayPayload(p.Memory.Span);
+            Assert.That(lastStreamId, Is.EqualTo(37u));
+            Assert.That(msg, Is.EqualTo("bye"));
         }
         finally { p.Release(); }
     }

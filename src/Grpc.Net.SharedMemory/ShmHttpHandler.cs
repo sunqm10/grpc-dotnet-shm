@@ -73,9 +73,17 @@ public sealed class ShmHttpHandler : DelegatingHandler
         }
         catch (FileNotFoundException)
         {
-            throw new InvalidOperationException(
+            throw new ShmEndpointUnavailableException(
                 $"Server not listening on segment '{_baseName}'. " +
                 $"Control segment '{ctlName}' not found.");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // Windows: the control file is being deleted (the server is shutting
+            // down), or this process lacks access to the endpoint.
+            throw new ShmEndpointUnavailableException(
+                $"Cannot open the control segment of '{_baseName}': access denied. " +
+                "The server may be shutting down, or this process lacks access to the endpoint.", ex);
         }
 
         Synchronization.ControlExchangeLock? exchangeLock = null;
@@ -161,6 +169,20 @@ public sealed class ShmHttpHandler : DelegatingHandler
             // Exhausted the stale-skip budget without seeing our nonce.
             throw new InvalidOperationException(
                 $"No matching connect response after {maxStaleResponses + 1} attempts (stale-skip budget exhausted).");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // On Windows a segment file that is being deleted (the server is
+            // shutting down) cannot be opened: "access denied". A genuine
+            // permission problem also lands here; the message says both.
+            throw new ShmEndpointUnavailableException(
+                $"Cannot open the shared memory segment for '{_baseName}': access denied. " +
+                "The server may be shutting down, or this process lacks access to the endpoint.", ex);
+        }
+        catch (RingClosedException ex)
+        {
+            throw new ShmEndpointUnavailableException(
+                $"The server on segment '{_baseName}' closed its endpoint while the connection was being established.", ex);
         }
         finally
         {

@@ -279,6 +279,12 @@ public sealed class ShmFallbackHandler : HttpMessageHandler
             return true;
         }
 
+        // No SHM server listening on the endpoint
+        if (ex is ShmEndpointUnavailableException)
+        {
+            return true;
+        }
+
         // InvalidOperation if SHM is not supported on this platform
         if (ex is InvalidOperationException &&
             (ex.Message.Contains("shared memory", StringComparison.OrdinalIgnoreCase) ||

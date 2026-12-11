@@ -778,6 +778,7 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfConnectionLost();
             ThrowIfDisposed();
             // BUG-FIX (round-10 GPT-5.5 #2): check _cancelled so a
             // remote Cancel/RST during our quota wait aborts the
@@ -2549,6 +2550,38 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
     /// observes the canceled state and aborts (matches grpc-go-shmem's
     /// closeStream-unblocks-acquireSendQuota fix).
     /// </summary>
+    /// <summary>
+    /// The connection is gone (see <see cref="ShmConnectionLostException"/>).
+    /// Ends the stream with that error: pending reads and the response surface
+    /// it (gRPC Unavailable), senders parked on flow-control quota are woken
+    /// and fail with it. A client stream's token is not canceled, which would
+    /// surface as Cancelled instead; a server stream's is, so the handler's
+    /// ServerCallContext observes the loss. First call wins.
+    /// </summary>
+    internal void AbortForConnectionLoss(ShmConnectionLostException error)
+    {
+        if (Interlocked.CompareExchange(ref _connectionLoss, error, null) != null)
+        {
+            return;
+        }
+        if (!IsClientStream)
+        {
+            CancelCancellationToken();
+        }
+        _sendQuotaWake.Set();
+        _inboundFrames.Writer.TryComplete(error);
+    }
+
+    private ShmConnectionLostException? _connectionLoss;
+
+    private void ThrowIfConnectionLost()
+    {
+        if (Volatile.Read(ref _connectionLoss) is { } loss)
+        {
+            throw new ShmConnectionLostException(loss.Message, loss.Unprocessed, loss);
+        }
+    }
+
     internal void AbortForFlowControl(string reason)
     {
         System.Diagnostics.Debug.WriteLine($"[shm-fc] stream {StreamId} AbortForFlowControl: {reason}");

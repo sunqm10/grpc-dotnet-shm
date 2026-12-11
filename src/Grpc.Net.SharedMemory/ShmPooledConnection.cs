@@ -87,6 +87,14 @@ internal sealed class ShmPooledConnection
     /// <summary>Gets whether the underlying connection has been closed.</summary>
     public bool IsClosed => _connection.IsClosed || State == ShmConnectionState.Closed;
 
+    /// <summary>
+    /// True when the pool may dispose this connection now: it finished
+    /// draining, has no streams left, or can carry nothing more anyway.
+    /// </summary>
+    public bool CanBeDisposed => State == ShmConnectionState.Closed
+        || _connection.IsTerminated
+        || (_connection.IsClosed && _connection.ActiveStreamCount == 0);
+
     /// <summary>Gets whether the connection is draining (GoAway received).</summary>
     public bool IsDraining => _connection.IsDraining || State == ShmConnectionState.Draining;
 

@@ -44,6 +44,16 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     private int _disposed;
     private int _goAwaySent;
     private volatile bool _goAwayReceived;
+    // Last-Stream-ID of the GOAWAY received from the peer (meaningful once
+    // _goAwayReceived is set). Streams above it were not started by the peer.
+    private uint _goAwayLastStreamId = uint.MaxValue;
+    // Server side: highest client stream id this connection accepted. Sent as
+    // the GOAWAY Last-Stream-ID so the client knows which streams were never
+    // started (gRFC G3 "Stream lifecycle").
+    private uint _lastAcceptedStreamId;
+    // The peer closed its side (ring or segment Closed) or the reader failed:
+    // the connection is gone even if this side has not disposed it yet.
+    private volatile bool _peerGone;
     private volatile bool _draining;
     private uint _maxConcurrentStreams;
 
@@ -204,7 +214,14 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     /// <summary>
     /// Gets whether the connection has been closed.
     /// </summary>
-    public bool IsClosed => Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _goAwaySent) != 0 || _goAwayReceived;
+    public bool IsClosed => Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _goAwaySent) != 0 || _goAwayReceived || _peerGone;
+
+    /// <summary>
+    /// True when the connection can carry nothing more: disposed, or the peer is
+    /// gone. A connection that only received GOAWAY is closed to new streams but
+    /// not terminated: the streams at or below Last-Stream-ID may still finish.
+    /// </summary>
+    internal bool IsTerminated => Volatile.Read(ref _disposed) != 0 || _peerGone;
 
     /// <summary>
     /// Gets whether the connection is draining (not accepting new streams).
@@ -451,6 +468,17 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             throw new InvalidOperationException($"Stream ID {streamId} already exists");
         }
 
+        // If the peer went away while we were adding the stream, OnPeerGone's
+        // walk of _streams may have missed it: end it here instead of leaving
+        // it to wait forever. Full fences on both sides (OnPeerGone sets
+        // _peerGone, fences, then walks) guarantee one of the two sees it.
+        Interlocked.MemoryBarrier();
+        if (_peerGone)
+        {
+            stream.AbortForConnectionLoss(new ShmConnectionLostException(
+                "The shared memory connection was lost before the call could start.", unprocessed: true));
+        }
+
         return stream;
     }
 
@@ -524,8 +552,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
 
         try
         {
-            var payload = message != null ? System.Text.Encoding.UTF8.GetBytes(message) : Array.Empty<byte>();
-            SendFrame(FrameType.GoAway, 0, GoAwayFlags.Draining, payload);
+            SendFrame(FrameType.GoAway, 0, GoAwayFlags.Draining, EncodeGoAwayPayload(GoAwayLastStreamId, message));
         }
         catch (ObjectDisposedException)
         {
@@ -545,6 +572,60 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         ThrowIfDisposed();
         var pingData = BitConverter.GetBytes(Environment.TickCount64);
         SendFrame(FrameType.Ping, 0, 0, pingData);
+    }
+
+    /// <summary>
+    /// Last-Stream-ID this side puts in its GOAWAY: the highest client stream it
+    /// accepted (server), or 0 (client, which accepts no streams).
+    /// </summary>
+    private uint GoAwayLastStreamId => _isClient ? 0u : Volatile.Read(ref _lastAcceptedStreamId);
+
+    /// <summary>
+    /// Internal GOAWAY payload: 4-byte big-endian Last-Stream-ID followed by
+    /// the UTF-8 debug message. The H2 codec adds the error code on the wire.
+    /// </summary>
+    internal static byte[] EncodeGoAwayPayload(uint lastStreamId, string? message)
+    {
+        var text = message != null ? System.Text.Encoding.UTF8.GetBytes(message) : Array.Empty<byte>();
+        var payload = new byte[4 + text.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(payload, lastStreamId & 0x7FFFFFFFu);
+        text.CopyTo(payload, 4);
+        return payload;
+    }
+
+    internal static (uint LastStreamId, string? Message) DecodeGoAwayPayload(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 4)
+        {
+            return (0, null);
+        }
+        var lastStreamId = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(payload) & 0x7FFFFFFFu;
+        var message = payload.Length > 4 ? System.Text.Encoding.UTF8.GetString(payload[4..]) : null;
+        return (lastStreamId, message);
+    }
+
+    /// <summary>
+    /// The peer closed its ring or segment, or the reader failed, without this
+    /// side shutting down. Every in-flight stream ends with
+    /// <see cref="ShmConnectionLostException"/> (gRPC Unavailable) and every
+    /// waiter is released. Without a GOAWAY covering a stream there is no
+    /// evidence the peer did not process it, so its outcome is unknown
+    /// (gRFC G3 "Connection shutdown").
+    /// </summary>
+    private void OnPeerGone(string reason, Exception cause)
+    {
+        _peerGone = true;
+        Interlocked.MemoryBarrier(); // pairs with CreateStream's re-check
+        foreach (var stream in _streams.Values)
+        {
+            var unprocessed = _goAwayReceived && _isClient && stream.StreamId > _goAwayLastStreamId;
+            stream.AbortForConnectionLoss(new ShmConnectionLostException(
+                unprocessed
+                    ? $"The server is shutting down and did not process this call (stream {stream.StreamId})."
+                    : $"The shared memory connection was lost while the call was in flight: {reason}. Its outcome is unknown.",
+                unprocessed,
+                cause));
+        }
     }
 
     internal void RemoveStream(uint streamId)
@@ -680,13 +761,23 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             {
                 tcs.TrySetResult(); // Normal shutdown
             }
-            catch (RingClosedException)
+            catch (RingClosedException ex)
             {
-                tcs.TrySetResult(); // Normal shutdown
+                // Our own shutdown closes the ring too; only a close we did
+                // not initiate means the peer went away.
+                if (!_disposeCts.IsCancellationRequested)
+                {
+                    OnPeerGone("the peer closed the connection", ex);
+                }
+                tcs.TrySetResult();
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Frame reader error: {ex.Message}");
+                if (!_disposeCts.IsCancellationRequested)
+                {
+                    OnPeerGone("the connection failed", ex);
+                }
                 tcs.TrySetException(ex);
             }
         })
@@ -787,13 +878,29 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                 break;
 
             case FrameType.GoAway:
-                _goAwayReceived = true;
-                var message = payloadLength > 0
-                    ? System.Text.Encoding.UTF8.GetString(payloadMemory.Span.Slice(0, payloadLength))
-                    : null;
+            {
+                var (lastStreamId, message) = DecodeGoAwayPayload(payloadMemory.Span.Slice(0, payloadLength));
                 payload.Release(); // Release before invoking user callback to prevent leak on throw.
-                GoAwayReceived?.Invoke(this, new GoAwayEventArgs(header.Flags, message));
+                _goAwayLastStreamId = lastStreamId;
+                _goAwayReceived = true;
+                if (_isClient)
+                {
+                    // gRFC G3 "Stream lifecycle": streams above the peer's
+                    // Last-Stream-ID were never started, so they can be retried
+                    // safely; fail them now. Streams at or below it may finish.
+                    foreach (var unstarted in _streams.Values)
+                    {
+                        if (unstarted.StreamId > lastStreamId)
+                        {
+                            unstarted.AbortForConnectionLoss(new ShmConnectionLostException(
+                                $"The server is shutting down and did not process this call (GOAWAY Last-Stream-ID {lastStreamId}, stream {unstarted.StreamId}).",
+                                unprocessed: true));
+                        }
+                    }
+                }
+                GoAwayReceived?.Invoke(this, new GoAwayEventArgs(header.Flags, message, lastStreamId));
                 break;
+            }
 
             case FrameType.WindowUpdate:
                 if (payloadLength < 4)
@@ -927,6 +1034,11 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                 return;
             }
             Interlocked.Increment(ref _serverStreamCount);
+            // Only the reader thread accepts streams, and client ids increase.
+            if (streamId > _lastAcceptedStreamId)
+            {
+                Volatile.Write(ref _lastAcceptedStreamId, streamId);
+            }
 
             // Publish to incoming streams channel.
             // Channel capacity is 2x maxConcurrentStreams to absorb the window
@@ -1597,7 +1709,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             Interlocked.Exchange(ref _goAwaySent, 1);
             try
             {
-                var payload = System.Text.Encoding.UTF8.GetBytes("Connection disposed");
+                var payload = EncodeGoAwayPayload(GoAwayLastStreamId, "Connection disposed");
                 _frameWriter?.Enqueue(FrameType.GoAway, 0, (byte)GoAwayFlags.Draining, payload);
             }
             catch { /* best-effort; writer may already be disposed */ }
@@ -1622,7 +1734,15 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         // behaviour).
         foreach (var stream in _streams.Values)
         {
-            try { stream.CompleteInbound(); }
+            // A stream still in flight when its connection is disposed has not
+            // finished: end it with an error (gRPC Unavailable), never as a
+            // clean end of stream, which surfaces as a missing grpc-status.
+            try
+            {
+                stream.AbortForConnectionLoss(new ShmConnectionLostException(
+                    "The shared memory connection was closed while the call was in flight. Its outcome is unknown.",
+                    unprocessed: false));
+            }
             catch { /* best effort */ }
         }
 
@@ -1735,7 +1855,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             Interlocked.Exchange(ref _goAwaySent, 1);
             try
             {
-                var payload = System.Text.Encoding.UTF8.GetBytes("Connection disposed");
+                var payload = EncodeGoAwayPayload(GoAwayLastStreamId, "Connection disposed");
                 _frameWriter?.Enqueue(FrameType.GoAway, 0, (byte)GoAwayFlags.Draining, payload);
             }
             catch { /* best-effort; writer may already be disposed */ }
@@ -1750,7 +1870,15 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         // rationale.
         foreach (var stream in _streams.Values)
         {
-            try { stream.CompleteInbound(); }
+            // A stream still in flight when its connection is disposed has not
+            // finished: end it with an error (gRPC Unavailable), never as a
+            // clean end of stream, which surfaces as a missing grpc-status.
+            try
+            {
+                stream.AbortForConnectionLoss(new ShmConnectionLostException(
+                    "The shared memory connection was closed while the call was in flight. Its outcome is unknown.",
+                    unprocessed: false));
+            }
             catch { /* best effort */ }
         }
 
@@ -1824,10 +1952,25 @@ public sealed class GoAwayEventArgs : EventArgs
     /// Creates new GoAwayEventArgs.
     /// </summary>
     public GoAwayEventArgs(byte flags, string? message)
+        : this(flags, message, 0)
+    {
+    }
+
+    /// <summary>
+    /// Creates new GoAwayEventArgs with the peer's Last-Stream-ID.
+    /// </summary>
+    public GoAwayEventArgs(byte flags, string? message, uint lastStreamId)
     {
         Flags = flags;
         Message = message;
+        LastStreamId = lastStreamId;
     }
+
+    /// <summary>
+    /// Gets the Last-Stream-ID: the highest stream the peer may still process.
+    /// Streams above it were not started.
+    /// </summary>
+    public uint LastStreamId { get; }
 }
 
 /// <summary>

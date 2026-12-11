@@ -122,9 +122,9 @@ public static class FrameProtocol
     /// <summary>
     /// Writes a GOAWAY frame.
     /// </summary>
-    public static void WriteGoAway(ShmRing ring, byte flags, string? debugMessage = null, CancellationToken cancellationToken = default)
+    public static void WriteGoAway(ShmRing ring, byte flags, string? debugMessage = null, CancellationToken cancellationToken = default, uint lastStreamId = 0)
     {
-        var payload = debugMessage != null ? System.Text.Encoding.UTF8.GetBytes(debugMessage) : Array.Empty<byte>();
+        var payload = ShmConnection.EncodeGoAwayPayload(lastStreamId, debugMessage);
         var header = new FrameHeader(FrameType.GoAway, 0, (uint)payload.Length, flags);
         WriteFrame(ring, header, payload.AsSpan(), cancellationToken);
     }
