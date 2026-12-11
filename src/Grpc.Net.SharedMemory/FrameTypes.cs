@@ -246,6 +246,31 @@ public static class ShmConstants
     public const int SpinIterationsMax = 10000;
 
     /// <summary>
+    /// Ring pre-wait spin (env <c>SHM_FUTEX_SPIN_ITERATIONS</c>). Before a
+    /// ring reader or writer blocks for data or space it polls the ring
+    /// indices; this runs for every wait primitive that does not opt out
+    /// (<see cref="Synchronization.IRingSync.SkipSpinWait"/>), which by
+    /// default is the Linux futex wait only (eventfd and Windows events
+    /// skip it; <c>SHM_WIN_ALLOW_SPIN=1</c> re-enables it on Windows).
+    /// <list type="bullet">
+    /// <item>unset or invalid: -1, adaptive spin between
+    /// <see cref="SpinIterationsMin"/> and <see cref="SpinIterationsMax"/>
+    /// (starting at <see cref="SpinIterationsDefault"/>).</item>
+    /// <item>0: no spin; block in the wait primitive straight away.</item>
+    /// <item>N &gt; 0: a fixed spin of N iterations (capped at
+    /// <see cref="SpinIterationsMax"/>), no adaptation.</item>
+    /// </list>
+    /// </summary>
+    public static readonly int RingSpinIterationsOverride = ParseRingSpinOverride(
+        Environment.GetEnvironmentVariable("SHM_FUTEX_SPIN_ITERATIONS"));
+
+    internal static int ParseRingSpinOverride(string? value) =>
+        int.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var n) && n >= 0
+            ? Math.Min(n, SpinIterationsMax)
+            : -1;
+
+    /// <summary>
     /// Writer-loop Phase 2 spin budget (iterations). Default 0 = NO SPIN,
     /// matching grpc-go-shmem's <c>shmSpinDefault = 0</c> policy
     /// (see <c>internal/transport/shm_spin_config.go</c>). With spin

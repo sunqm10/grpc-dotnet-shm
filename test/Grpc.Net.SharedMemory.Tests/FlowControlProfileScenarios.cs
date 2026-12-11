@@ -67,7 +67,7 @@ public static class FlowControlProfileScenarios
         try
         {
             var options = ParseOptions(args, i + 2);
-            Console.WriteLine($"PROFILE window={ShmConstants.InitialWindowSize} fairMaxFrame={ShmConstants.FairMaxFramePayload}");
+            Console.WriteLine($"PROFILE window={ShmConstants.InitialWindowSize} fairMaxFrame={ShmConstants.FairMaxFramePayload} ringSpin={ShmConstants.RingSpinIterationsOverride}");
             if (options.TryGetValue("expect-window", out var w) && ShmConstants.InitialWindowSize != int.Parse(w))
             {
                 Console.WriteLine($"FAIL profile not applied: window {ShmConstants.InitialWindowSize}, expected {w}");
@@ -79,6 +79,7 @@ public static class FlowControlProfileScenarios
                 "concurrent-unary" => ConcurrentUnaryAsync(options).GetAwaiter().GetResult(),
                 "dispose-midflight" => DisposeMidflightAsync(options).GetAwaiter().GetResult(),
                 "dial" => DialAsync(options).GetAwaiter().GetResult(),
+                "profile" => ExitOk, // just the PROFILE line
                 var other => throw new ArgumentException($"unknown scenario '{other}'"),
             };
         }
