@@ -139,7 +139,8 @@ sealed record CellSample(
 /// What one matrix cell runs: arm, concurrency model, and the SHM settings
 /// that depend on them.
 /// </summary>
-sealed record MatrixCell(string Arm, string Model, int Concurrency, bool ShmSingleStream, ulong ShmRingBytes)
+sealed record MatrixCell(string Arm, string Model, int Concurrency, bool ShmSingleStream, ulong ShmRingBytes,
+    string ShmProfile = "default")
 {
     public const string Multiplexed = "multiplexed";
     public const string ClientsModel = "clients";
@@ -180,6 +181,10 @@ sealed class MatrixOptions
 
     /// <summary>"default" or "equal"; see Http2Parity.cs.</summary>
     public string? Arm;
+
+    /// <summary>SHM preset from benchmark-shm/shm_profiles.json (--shm-profile).</summary>
+    public string ShmProfileName = "default";
+    public ShmProfile? ShmProfile;
 
     /// <summary>
     /// multiplexed: one client, one connection, N concurrent calls, SHM
@@ -240,6 +245,15 @@ static class MatrixRunner
                 {
                     Console.WriteLine($"Refusing to resume: {opt.OutPath} was measured on '{prevToolchain}', " +
                                       $"this process runs '{meta["toolchain"]}'.");
+                    Environment.Exit(3);
+                }
+                // One file, one SHM preset (files from before presets are "default").
+                var prevProfile = root.TryGetProperty("shm_profile", out var sp) && sp.TryGetProperty("name", out var spn)
+                    ? spn.GetString() : "default";
+                if (prevProfile != opt.ShmProfileName)
+                {
+                    Console.WriteLine($"Refusing to resume: {opt.OutPath} was measured with SHM profile " +
+                                      $"'{prevProfile}', this run uses '{opt.ShmProfileName}'.");
                     Environment.Exit(3);
                 }
                 // Keep when the file was started; record when each block started.
@@ -348,7 +362,8 @@ static class MatrixRunner
                     opt.Arm!, model, conc,
                     ShmSingleStream: model == MatrixCell.ClientsModel,
                     ShmRingBytes: model == MatrixCell.ClientsModel && conc >= opt.HighConcurrency
-                        ? opt.ClientsRingBytes : MatrixOptions.DefaultRingBytes);
+                        ? opt.ClientsRingBytes : MatrixOptions.DefaultRingBytes,
+                    ShmProfile: opt.ShmProfileName);
                 cell.Validate();
                 var samples = new List<CellSample>();
 
@@ -488,7 +503,7 @@ static class MatrixRunner
                 }
 
                 if (samples.Count > 0)
-                    runs.Add(BuildRun(workload, transport, payload, cell, opt, samples));
+                    runs.Add(BuildRun(workload, transport, payload, cell, opt, samples, env?.Connect));
                 Checkpoint();
             }
         }
@@ -735,7 +750,7 @@ static class MatrixRunner
 
     static Dictionary<string, object?> BuildRun(
         string workload, string transport, int payload, MatrixCell cell,
-        MatrixOptions opt, List<CellSample> samples)
+        MatrixOptions opt, List<CellSample> samples, Dictionary<string, object?>? connect)
     {
         var h2 = Http2Parity.Describe(transport, cell.Arm, cell.ShmRingBytes);
         var c2s = (Dictionary<string, object?>)h2["client_to_server"]!;
@@ -776,6 +791,8 @@ static class MatrixRunner
             ["max_frame_bytes"] = c2s["max_frame"],
             ["http2"] = h2,
             ["ops_total"] = samples.Sum(s => s.Ops),
+            // Opening the cell's connections, all at once; not in latency_us.
+            ["connect"] = connect,
         };
     }
 
@@ -812,6 +829,7 @@ static class MatrixRunner
             },
             ["clients_ring_bytes_at_high_concurrency"] = (long)opt.ClientsRingBytes,
             ["high_concurrency_rule"] = $"concurrency >= {opt.HighConcurrency} runs payloads up to {opt.HighConcurrencyMaxPayload} B only",
+            ["shm_profile"] = (opt.ShmProfile ?? ShmProfile.Load(opt.ShmProfileName)).ToJson(),
             ["spin"] = SpinState(),
             ["system_cpu_method"] = OperatingSystem.IsWindows()
                 ? "GetSystemTimes, busy percent of all logical CPUs over the measurement window"
@@ -824,22 +842,36 @@ static class MatrixRunner
     }
 
     /// <summary>
-    /// Spin and yield behaviour in effect. The run refuses to start if any
-    /// SHM_* variable is set, so these are the library defaults.
+    /// Spin and yield behaviour in effect. The run refuses to start unless the
+    /// SHM_* variables are exactly those of its preset (shm_profile).
     /// </summary>
     static Dictionary<string, object?> SpinState() => new()
     {
         ["SHM_WRITER_SPIN_ITERATIONS"] = Environment.GetEnvironmentVariable("SHM_WRITER_SPIN_ITERATIONS"),
         ["SHM_WIN_ALLOW_SPIN"] = Environment.GetEnvironmentVariable("SHM_WIN_ALLOW_SPIN"),
         ["SHM_EVENTFD_WAKE"] = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE"),
+        ["SHM_FUTEX_SPIN_ITERATIONS"] = Environment.GetEnvironmentVariable("SHM_FUTEX_SPIN_ITERATIONS"),
         ["writer_loop_spin_iterations"] = ShmConstants.WriterLoopSpinIterations,
-        ["ring_wait_adaptive_spin"] = OperatingSystem.IsWindows()
-            ? "off (Windows default; SHM_WIN_ALLOW_SPIN unset)"
-            : "ON: Linux futex path spins 2000-10000 iterations before blocking; no switch except SHM_EVENTFD_WAKE=1",
+        ["ring_wait_adaptive_spin"] = RingSpinState(),
         ["single_stream_idle_yield"] = "one Thread.Yield per writer idle->block transition, only on single-stream connections (clients model)",
         ["mres_default_spin"] = ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
-        ["deferred_frame_busy_wait"] = "known: the writer loop does not block while frames are parked for flow control; rare at a 32 MiB window",
+        ["deferred_frame_wait"] = "blocks until a window update, refund, cancel or stream removal (no busy wait)",
     };
+
+    static string RingSpinState()
+    {
+        var eventfd = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE") == "1";
+        if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("SHM_WIN_ALLOW_SPIN") != "1")
+            return "off (Windows default; SHM_WIN_ALLOW_SPIN unset)";
+        if (OperatingSystem.IsLinux() && eventfd)
+            return "off (eventfd wake path never spins)";
+        return ShmConstants.RingSpinIterationsOverride switch
+        {
+            0 => "off (SHM_FUTEX_SPIN_ITERATIONS=0)",
+            > 0 and var n => $"ON: fixed {n} iterations before blocking (SHM_FUTEX_SPIN_ITERATIONS)",
+            _ => "ON: futex path spins 2000-10000 iterations (adaptive) before blocking; SHM_FUTEX_SPIN_ITERATIONS=0 turns it off",
+        };
+    }
 
     static (string Commit, bool Dirty) ResolveCommit(MatrixOptions opt)
     {

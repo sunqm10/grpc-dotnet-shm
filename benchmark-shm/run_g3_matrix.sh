@@ -6,7 +6,18 @@
 # from its results file, so an interrupted run is continued by running the
 # command again.
 #
-#   bash benchmark-shm/run_g3_matrix.sh [--dotnet PATH] [--os-label NAME]
+#   bash benchmark-shm/run_g3_matrix.sh [--dotnet PATH] [--os-label NAME] [--shm-profile NAME]
+#
+# --shm-profile picks an SHM preset from benchmark-shm/shm_profiles.json
+# (default, nospin, eventfd, frame16k): the script sets exactly that preset's
+# SHM_* variables, measures the cells it lists, and writes to
+#   out/g3/<os>/profile-<name>/...   (default keeps out/g3/<os>/...)
+# Every results file records the preset as shm_profile. Any SHM_* variable
+# already set in the caller's environment is refused, as before.
+#
+# --smoke runs a few-minute check of the same path instead of the matrix: the
+# preset's first payload, concurrency 1 and 10, 1 s warmup, 2 s, one
+# repetition, into out/g3-smoke/<os>/... Not data.
 #
 # The two arms ALTERNATE in blocks of one (model, workload, payload) group -
 # four concurrency levels x two transports, about 15 minutes - instead of each
@@ -24,10 +35,14 @@ set -euo pipefail
 
 DOTNET=dotnet
 OS_LABEL=$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/mingw.*/windows/;s/msys.*/windows/')
+PROFILE=default
+SMOKE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dotnet) DOTNET=$2; shift 2 ;;
     --os-label) OS_LABEL=$2; shift 2 ;;
+    --shm-profile) PROFILE=$2; shift 2 ;;
+    --smoke) SMOKE=1; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -42,10 +57,37 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "refusing to measure on a dirty tree" >&2; git status --short >&2; exit 2
 fi
 if env | grep -q '^SHM_'; then
-  echo "refusing to measure with SHM_* variables set" >&2; env | grep '^SHM_' >&2; exit 2
+  echo "refusing to measure with SHM_* variables set (use --shm-profile)" >&2; env | grep '^SHM_' >&2; exit 2
 fi
+# The preset: its environment, cells and OS (benchmark-shm/shm_profiles.json).
+preset() {  # field -> shell words
+  "$PY" -I - "$PROFILE" "$1" <<'PYEOF'
+import json, sys
+name, field = sys.argv[1], sys.argv[2]
+profiles = {k: v for k, v in json.load(open("benchmark-shm/shm_profiles.json")).items() if not k.startswith("_")}
+if name not in profiles:
+    sys.exit(f"unknown SHM profile '{name}' (known: {', '.join(profiles)})")
+p = profiles[name]
+if field == "env":
+    print(" ".join(f"{k}={v}" for k, v in p["env"].items()))
+elif field in ("concurrency", "payloads", "os"):
+    print(" ".join(str(x) for x in p.get(field, [])))
+elif field == "in_profile":
+    print("yes" if p["in_shm_h2_profile"] else "no")
+PYEOF
+}
+PRESET_ENV=$(preset env) || exit 2
+PRESET_OS=$(preset os)
+if [ -n "$PRESET_OS" ] && ! echo " $PRESET_OS " | grep -q " $OS_LABEL "; then
+  echo "SHM profile $PROFILE runs on $PRESET_OS only, not $OS_LABEL" >&2; exit 2
+fi
+for kv in $PRESET_ENV; do export "${kv?}"; done
 COMMIT=$(git rev-parse HEAD)
 OUT=benchmark-shm/out/g3/$OS_LABEL
+[ "$SMOKE" = 1 ] && OUT=benchmark-shm/out/g3-smoke/$OS_LABEL
+[ "$PROFILE" = default ] || OUT=$OUT/profile-$PROFILE
+echo "SHM profile $PROFILE: ${PRESET_ENV:-no SHM_* variables}"
+[ "$(preset in_profile)" = yes ] || echo "NOTE: SHM profile $PROFILE is OUTSIDE the gRFC SHM/H2-1 profile"
 RUNTIMES=$("$DOTNET" --list-runtimes)
 echo "commit $COMMIT -> $OUT"
 echo "$RUNTIMES" | grep -E "NETCore.App 10\.|AspNetCore.App 10\."
@@ -75,7 +117,15 @@ check_runtimes() {
 }
 
 RB=benchmark-shm/ringbench/bin/Release/net10.0/RingBench.dll
-PAYLOADS="1 1024 16384 65536 262144 1048576 4194304"
+PAYLOADS=$(preset payloads); PAYLOADS=${PAYLOADS:-1 1024 16384 65536 262144 1048576 4194304}
+CONCURRENCY=$(preset concurrency); CONCURRENCY=${CONCURRENCY:-1 10 100 1000}
+RB_SHORT=(); OFF_SHORT=()
+if [ "$SMOKE" = 1 ]; then
+  PAYLOADS=${PAYLOADS%% *}; CONCURRENCY="1 10"
+  RB_SHORT=(--matrix-warmup-s 1 --matrix-duration-s 2 --matrix-reps 1)
+  OFF_SHORT=(--warmup 1 --duration 2 --reps 1)
+fi
+CONC_CSV=$(echo $CONCURRENCY | tr ' ' ',')
 
 run_block() {  # suite arm model workload payload
   local suite=$1 arm=$2 model=$3 workload=$4 payload=$5 dir="$OUT/$1/$2"
@@ -83,12 +133,14 @@ run_block() {  # suite arm model workload payload
   check_runtimes
   echo "$(date -u +%FT%TZ) $suite $arm $model $workload ${payload}B"
   if [ "$suite" = ringbench ]; then
-    "$DOTNET" "$RB" --matrix --matrix-arm "$arm" --matrix-resume \
+    "$DOTNET" "$RB" --matrix --matrix-arm "$arm" --matrix-resume --shm-profile "$PROFILE" \
       --matrix-models "$model" --matrix-workloads "$workload" --matrix-payloads "$payload" \
+      --matrix-concurrency "$CONC_CSV" ${RB_SHORT[@]+"${RB_SHORT[@]}"} \
       --matrix-out "$dir/results.json" < /dev/null >> "$dir/run.log" 2>&1 \
       || echo "  ringbench $arm exited $?"
   else
     (cd benchmark-shm && "$PY" -I run_official_harness.py --dotnet "$DOTNET" --arm "$arm" \
+       --shm-profile "$PROFILE" --concurrency "$CONC_CSV" ${OFF_SHORT[@]+"${OFF_SHORT[@]}"} \
        --models "$model" --workloads "$workload" --payloads "$payload" \
        --out "../$dir/results.json") < /dev/null >> "$dir/run.log" 2>&1 \
       || echo "  official $arm exited $?"

@@ -222,6 +222,9 @@ for (int i = 0; i < args.Length; i++)
         matrixOptions.Resume = true;
     if (args[i] == "--matrix-arm")
         matrixOptions.Arm = args[++i].ToLowerInvariant();
+    // SHM preset (benchmark-shm/shm_profiles.json); client and server alike.
+    if (args[i] == "--shm-profile")
+        matrixOptions.ShmProfileName = args[++i].ToLowerInvariant();
     if (args[i] == "--matrix-models")
         matrixOptions.Models = SplitCsv(args[++i]);
     if (args[i] == "--matrix-clients-ring-bytes")
@@ -238,9 +241,10 @@ for (int i = 0; i < args.Length; i++)
 }
 
 // The gRFC G3 matrix runs one of two arms (Http2Parity.cs). Either way the
-// SHM side runs at its profile defaults, so no SHM_* variable may be set and
-// none of the legacy tuning flags may be used: they would change what is
-// being measured. Checked in the client and in every server process.
+// SHM side runs one named preset (--shm-profile, default "default" = the
+// library defaults): its SHM_* variables and no others, and none of the
+// legacy tuning flags, which would change what is being measured. Checked in
+// the client and in every server process.
 if (matrixMode || Http2Parity.IsArm(ShmBenchConfig.Arm))
 {
     var arm = matrixMode ? matrixOptions.Arm : ShmBenchConfig.Arm;
@@ -249,14 +253,14 @@ if (matrixMode || Http2Parity.IsArm(ShmBenchConfig.Arm))
         Console.Error.WriteLine("--matrix requires --matrix-arm default|equal.");
         Environment.Exit(2);
     }
-    var leaked = Environment.GetEnvironmentVariables().Keys.Cast<string>()
-        .Where(k => k.StartsWith("SHM_", StringComparison.Ordinal)).OrderBy(k => k).ToList();
+    matrixOptions.ShmProfile = ShmProfile.Load(matrixOptions.ShmProfileName);
+    var violation = matrixOptions.ShmProfile.Violation();
     var legacy = new[] { "--fair", "--jumbo", "--jumbo32", "--probe-window", "--spin", "--inline-rx" }
         .Where(args.Contains).ToList();
-    if (leaked.Count > 0 || legacy.Count > 0)
+    if (violation != null || legacy.Count > 0)
     {
-        Console.Error.WriteLine("The matrix runs SHM at its profile defaults; refusing to run with " +
-            string.Join(", ", leaked.Select(k => $"{k}={Environment.GetEnvironmentVariable(k)}").Concat(legacy)) + ".");
+        Console.Error.WriteLine("The matrix runs SHM under one named preset; refusing to run: " +
+            string.Join("; ", new[] { violation }.Concat(legacy.Select(f => $"legacy flag {f}")).Where(x => x != null)) + ".");
         Environment.Exit(2);
     }
     ShmBenchConfig.Arm = arm;
@@ -863,6 +867,8 @@ static IEnumerable<string> MatrixServerArgs(MatrixCell cell)
 {
     yield return "--arm";
     yield return cell.Arm;
+    yield return "--shm-profile";
+    yield return cell.ShmProfile;
     yield return "--ring-bytes";
     yield return cell.ShmRingBytes.ToString(CultureInfo.InvariantCulture);
     if (!cell.ShmSingleStream)
@@ -877,19 +883,45 @@ static GrpcChannelOptions MatrixChannelOptions(HttpMessageHandler handler) => ne
     MaxSendMessageSize = 512 * 1024 * 1024,
 };
 
-// Opens every client's connection before the cell is measured, ONE AT A TIME.
-// The SHM control segment is a single SPSC ring pair shared by every dialer:
-// concurrent CONNECTs from separate clients corrupt it or consume each
-// other's ACCEPT (the pool serialises dials only within one handler). Dialing
-// sequentially avoids that; setup is outside the measured window either way.
-// UDS gets the same treatment so both transports start a cell identically.
-static async Task ConnectAllAsync(IReadOnlyList<BenchmarkService.BenchmarkServiceClient> clients)
+// Opens every client's connection before the cell is measured, ALL AT ONCE,
+// and returns how long that took (recorded per cell as "connect", outside
+// latency_us). A throwaway probe connection first waits for the server and
+// warms its call path, so the measured connections time connection setup,
+// not server start-up. Each connection's time is its first call (empty
+// request and response). SHM dialers serialise only on the gRFC control
+// exchange lock; UDS gets the identical treatment.
+static async Task<Dictionary<string, object?>> ConnectAllAsync(
+    IReadOnlyList<BenchmarkService.BenchmarkServiceClient> clients, Func<GrpcChannel> newProbeChannel)
 {
-    var sw = Stopwatch.StartNew();
-    foreach (var c in clients)
-        await WaitForServerReadyAsync(c, TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+    using (var probe = newProbeChannel())
+        await WaitForServerReadyAsync(new BenchmarkService.BenchmarkServiceClient(probe), TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+
+    var total = Stopwatch.StartNew();
+    var times = await Task.WhenAll(clients.Select(async c =>
+    {
+        await Task.Yield();
+        var sw = Stopwatch.StartNew();
+        await c.UnaryCallAsync(new SimpleRequest { ResponseSize = 0 },
+            deadline: DateTime.UtcNow.AddSeconds(180)).ResponseAsync.ConfigureAwait(false);
+        return sw.Elapsed.TotalMilliseconds;
+    })).ConfigureAwait(false);
+    var totalMs = total.Elapsed.TotalMilliseconds;
+    Array.Sort(times);
+    double Pct(double q) => times[Math.Min(times.Length - 1, (int)Math.Ceiling(q * times.Length) - 1)];
     if (clients.Count > 1)
-        Console.WriteLine($"  connected {clients.Count} clients in {sw.Elapsed.TotalSeconds:F1}s");
+        Console.WriteLine($"  connected {clients.Count} clients concurrently in {totalMs / 1000:F2}s " +
+                          $"(p50 {Pct(0.50):F1} ms, p99 {Pct(0.99):F1} ms per connection)");
+    return new Dictionary<string, object?>
+    {
+        ["mode"] = "concurrent",
+        ["connections"] = clients.Count,
+        ["total_ms"] = Math.Round(totalMs, 3),
+        ["p50_ms"] = Math.Round(Pct(0.50), 3),
+        ["p99_ms"] = Math.Round(Pct(0.99), 3),
+        ["max_ms"] = Math.Round(times[^1], 3),
+        ["measures"] = "each connection's first call (empty request and response), all connections started at once, " +
+                       "after a probe connection warmed the server",
+    };
 }
 
 async Task<BenchEnv> StartUdsMatrixEnv(MatrixCell cell)
@@ -906,18 +938,19 @@ async Task<BenchEnv> StartUdsMatrixEnv(MatrixCell cell)
             await Task.Delay(20).ConfigureAwait(false);
 
         // Separate SocketsHttpHandler instances never share a connection.
+        GrpcChannel NewChannel() => GrpcChannel.ForAddress("http://localhost",
+            MatrixChannelOptions(Http2Parity.NewUdsHandler(sockPath, cell.Arm)));
         for (int i = 0; i < cell.Clients; i++)
-            channels.Add(GrpcChannel.ForAddress("http://localhost",
-                MatrixChannelOptions(Http2Parity.NewUdsHandler(sockPath, cell.Arm))));
+            channels.Add(NewChannel());
         var clients = channels.Select(c => new BenchmarkService.BenchmarkServiceClient(c)).ToList();
-        await ConnectAllAsync(clients).ConfigureAwait(false);
+        var connect = await ConnectAllAsync(clients, NewChannel).ConfigureAwait(false);
 
         return new BenchEnv("uds", clients, channels, async () =>
         {
             foreach (var c in channels) c.Dispose();
             await StopServerProcessAsync(serverProcess).ConfigureAwait(false);
             try { if (File.Exists(sockPath)) File.Delete(sockPath); } catch { }
-        }, serverProcess);
+        }, serverProcess) { Connect = connect };
     }
     catch
     {
@@ -938,9 +971,8 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
     var channels = new List<GrpcChannel>();
     try
     {
-        for (int i = 0; i < cell.Clients; i++)
-        {
-            var handler = new ShmControlHandler(segmentName, new ShmClientTransportOptions
+        GrpcChannel NewChannel() => GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(
+            new ShmControlHandler(segmentName, new ShmClientTransportOptions
             {
                 SingleStreamMode = cell.ShmSingleStream,
                 RingCapacity = cell.ShmRingBytes,
@@ -950,11 +982,11 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
                 // SocketsHttpHandler) instead of the pool opening more.
                 MaxConnectionCount = 1,
                 ConnectTimeout = TimeSpan.FromSeconds(120),
-            });
-            channels.Add(GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(handler)));
-        }
+            })));
+        for (int i = 0; i < cell.Clients; i++)
+            channels.Add(NewChannel());
         var clients = channels.Select(c => new BenchmarkService.BenchmarkServiceClient(c)).ToList();
-        await ConnectAllAsync(clients).ConfigureAwait(false);
+        var connect = await ConnectAllAsync(clients, NewChannel).ConfigureAwait(false);
 
         return new BenchEnv("shm", clients, channels, async () =>
         {
@@ -963,7 +995,7 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
             Segment.TryRemoveSegment(segmentName);
             Segment.TryRemoveSegment(segmentName + "_ctl");
             Segment.TryRemoveSegmentsByPrefix(segmentName);
-        }, serverProcess);
+        }, serverProcess) { Connect = connect };
     }
     catch
     {
@@ -2063,6 +2095,8 @@ sealed class BenchEnv : IAsyncDisposable
     public IReadOnlyList<BenchmarkService.BenchmarkServiceClient> Clients { get; }
     public IReadOnlyList<GrpcChannel> Channels { get; }
     public Process? ServerProcess { get; }
+    /// <summary>How opening the connections went (ConnectAllAsync); matrix cells only.</summary>
+    public Dictionary<string, object?>? Connect { get; init; }
     private readonly Func<Task> _cleanup;
 
     public BenchEnv(string transport, BenchmarkService.BenchmarkServiceClient client, GrpcChannel channel, Func<Task> cleanup, Process? serverProcess = null)

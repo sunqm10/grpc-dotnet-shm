@@ -59,6 +59,38 @@ REPO_ROOT = SCRIPT_DIR.parent
 SERVER_DLL = REPO_ROOT / "perf/benchmarkapps/GrpcAspNetCoreServer/bin/Release/net10.0/GrpcAspNetCoreServer.dll"
 CLIENT_DLL = REPO_ROOT / "perf/benchmarkapps/GrpcClient/bin/Release/net10.0/GrpcClient.dll"
 
+PROFILES_FILE = SCRIPT_DIR / "shm_profiles.json"
+
+
+def load_shm_profile(name):
+    """The SHM preset NAME from shm_profiles.json; exits on an unknown name."""
+    profiles = {k: v for k, v in json.loads(PROFILES_FILE.read_text()).items() if not k.startswith("_")}
+    if name not in profiles:
+        sys.exit(f"unknown SHM profile '{name}' (known: {', '.join(profiles)})")
+    p = profiles[name]
+    return {"name": name, "env": dict(p["env"]), "in_shm_h2_profile": p["in_shm_h2_profile"],
+            "description": p["description"], "os": p.get("os")}
+
+
+def shm_profile_violation(profile):
+    """Why this environment may not run under PROFILE, or None: the SHM_*
+    variables must be exactly the preset's, on an OS it allows."""
+    actual = {k: v for k, v in os.environ.items() if k.startswith("SHM_")}
+    problems = []
+    for k in sorted(actual):
+        if k not in profile["env"]:
+            problems.append(f"{k}={actual[k]} is not part of SHM profile '{profile['name']}'")
+        elif profile["env"][k] != actual[k]:
+            problems.append(f"{k}={actual[k]}, but SHM profile '{profile['name']}' sets {profile['env'][k]}")
+    for k, v in profile["env"].items():
+        if k not in actual:
+            problems.append(f"SHM profile '{profile['name']}' requires {k}={v}, which is not set")
+    here = "windows" if sys.platform.startswith("win") else "linux" if sys.platform.startswith("linux") else "other"
+    if profile["os"] and here not in profile["os"]:
+        problems.append(f"SHM profile '{profile['name']}' runs on {'/'.join(profile['os'])} only, not {here}")
+    return "; ".join(problems) or None
+
+
 # Contract workload name -> upstream GrpcClient scenario.
 SCENARIOS = {"unary": "unary", "streaming": "pingpongstreaming"}
 
@@ -66,6 +98,9 @@ SCENARIOS = {"unary": "unary", "streaming": "pingpongstreaming"}
 RE_RPS = re.compile(r"RPS:\s*([\d,]+)")
 RE_MEAN = re.compile(r"Mean latency:\s*([\d.]+)ms")
 RE_PCT = re.compile(r"(\d+) percentile latency:\s*([\d.]+)ms")
+# GrpcClient --preconnect: the connections opened all at once before the scenario.
+RE_CONNECT = re.compile(r"Connected (\d+) connection\(s\) concurrently: total ([\d.]+) ms, "
+                        r"p50 ([\d.]+) ms, p99 ([\d.]+) ms, max ([\d.]+) ms")
 # GrpcClient logs every failed call as "Error message: <exception>" and then
 # keeps going - failures still count toward RPS and latency. A failure INSIDE
 # the measurement window invalidates the repetition.
@@ -364,12 +399,12 @@ def client_env(arm):
 
 
 def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, duration):
+    # --preconnect: open every connection, all at once, before the scenario
+    # and report how long it took (recorded as "connect", not in latency).
     if cell["model"] == "clients":
-        # --preconnect: open the N connections one at a time before the
-        # scenario (SHM's control ring is single-producer; see GrpcClient).
         topology = ["-c", str(cell["conc"]), "--streams", "1", "--preconnect"]
     else:
-        topology = ["-c", "1", "--streams", str(cell["conc"])]
+        topology = ["-c", "1", "--streams", str(cell["conc"]), "--preconnect"]
     args = [dotnet, str(CLIENT_DLL),
             "--url", "http://localhost:5000", "--protocol", "h2c",
             "--scenario", scenario, *topology,
@@ -387,7 +422,7 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
         if cell["arm"] == "equal":
             args += ["--h2StreamWindow", str(EQUAL_STREAM_WINDOW)]
 
-    # 1000 sequential SHM dials take about 2 minutes on Windows.
+    # Opening 1000 SHM connections takes most of a minute on Windows.
     budget = (warmup + duration) * 3 + 120 + (cell["conc"] * 0.25 if cell["model"] == "clients" else 0)
     with SystemCpu() as cpu:
         r = subprocess.run(args, capture_output=True, text=True, timeout=budget,
@@ -409,7 +444,11 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
         raise RuntimeError(f"client exit {r.returncode}: " + " | ".join(tail))
 
     h2 = RE_CLIENT_H2.search(out)
+    conn = RE_CONNECT.search(out)
     return {
+        "connect": {"connections": int(conn.group(1)), "total_ms": float(conn.group(2)),
+                    "p50_ms": float(conn.group(3)), "p99_ms": float(conn.group(4)),
+                    "max_ms": float(conn.group(5))} if conn else None,
         # The client reports milliseconds; the schema is microseconds.
         "p50": pct[50] * 1000.0,
         "p90": pct.get(90, float("nan")) * 1000.0,
@@ -484,7 +523,21 @@ def build_run(workload, transport, payload, cell, opt, samples, server_log):
         "stream_window_bytes": h2["client_to_server"]["stream_window"],
         "max_frame_bytes": h2["client_to_server"]["max_frame"],
         "http2": h2,
+        "connect": connect_block(samples),
     }
+
+
+def connect_block(samples):
+    """Opening the connections, all at once, before each repetition's client
+    run; medians over repetitions. Not part of latency_us."""
+    conns = [x["connect"] for x in samples if x.get("connect")]
+    if not conns:
+        return None
+    return {"mode": "concurrent", "connections": conns[0]["connections"],
+            **{k: round(median([c[k] for c in conns]), 3) for k in ("total_ms", "p50_ms", "p99_ms", "max_ms")},
+            "repetitions": len(conns),
+            "measures": "each connection's first call (empty request), all connections started at once, "
+                        "after a probe connection warmed the server; median over repetitions"}
 
 
 def cell_key(r):
@@ -519,12 +572,15 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--commit", help="override the recorded commit SHA")
     ap.add_argument("--no-resume", action="store_true")
+    ap.add_argument("--shm-profile", default="default",
+                    help="SHM preset from shm_profiles.json; its SHM_* variables and no others must be set")
     opt = ap.parse_args()
 
-    # Both arms run SHM at its profile defaults: no SHM_* variable may be set.
-    leaked = sorted(k for k in os.environ if k.startswith("SHM_"))
-    if leaked:
-        sys.exit("refusing to run with " + ", ".join(f"{k}={os.environ[k]}" for k in leaked))
+    # Both arms run SHM under one named preset (default: library defaults).
+    shm_profile = load_shm_profile(opt.shm_profile)
+    violation = shm_profile_violation(shm_profile)
+    if violation:
+        sys.exit("refusing to run: " + violation)
 
     for dll in (SERVER_DLL, CLIENT_DLL):
         if not dll.exists():
@@ -552,8 +608,10 @@ def main():
         "high_concurrency_rule": f"concurrency >= {opt.high_concurrency} runs payloads up to "
                                  f"{opt.high_concurrency_max_payload} B only",
         "max_message_bytes": MAX_MESSAGE_BYTES,
-        "spin": {"SHM_WRITER_SPIN_ITERATIONS": None, "SHM_WIN_ALLOW_SPIN": None, "SHM_EVENTFD_WAKE": None,
-                 "note": "no SHM_* variable set (enforced); library defaults, see ringbench results for detail"},
+        "shm_profile": {k: shm_profile[k] for k in ("name", "env", "in_shm_h2_profile", "description")},
+        "spin": {k: os.environ.get(k) for k in ("SHM_WRITER_SPIN_ITERATIONS", "SHM_WIN_ALLOW_SPIN",
+                                                 "SHM_EVENTFD_WAKE", "SHM_FUTEX_SPIN_ITERATIONS")}
+                | {"note": "exactly the SHM_* variables of shm_profile (enforced); see ringbench results for detail"},
         "system_cpu_method": ("GetSystemTimes" if sys.platform.startswith("win") else "/proc/stat")
                              + ", busy percent of all logical CPUs over the measurement window",
         "runs": [], "complete": False,
@@ -563,6 +621,10 @@ def main():
     if not opt.no_resume and opt.out.exists():
         prev = json.loads(opt.out.read_text())
         # One file, one runtime: refuse to append after the machine's .NET changed.
+        prev_profile = (prev.get("shm_profile") or {}).get("name", "default")
+        if prev_profile != shm_profile["name"]:
+            sys.exit(f"refusing to resume {opt.out}: measured with SHM profile '{prev_profile}', "
+                     f"this run uses '{shm_profile['name']}'")
         if prev.get("toolchain") and prev["toolchain"] != meta["toolchain"]:
             sys.exit(f"refusing to resume {opt.out}: measured on '{prev['toolchain']}', now '{meta['toolchain']}'")
         meta["started_utc"] = prev.get("started_utc", meta["started_utc"])

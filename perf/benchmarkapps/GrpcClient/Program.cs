@@ -111,7 +111,7 @@ class Program
         rootCommand.Add(shmRingBytesOption);
         rootCommand.Add(shmMaxConnectionsOption);
         rootCommand.Add(h2StreamWindowOption);
-        var preconnectOption = new Option<bool>("--preconnect") { DefaultValueFactory = (r) => false, Description = "Open every connection, one at a time, before the scenario starts" };
+        var preconnectOption = new Option<bool>("--preconnect") { DefaultValueFactory = (r) => false, Description = "Open every connection, all at once, before the scenario starts, and report how long it took" };
         rootCommand.Add(preconnectOption);
         rootCommand.Add(connectionsOption);
         rootCommand.Add(warmupOption);
@@ -494,22 +494,22 @@ class Program
         }
     }
 
-    // Opens each channel's connection with one call, sequentially, before the
-    // scenario. Connections are otherwise opened lazily by the first calls of
-    // the warmup, all at once. The shared memory transport's control segment
-    // is a single-producer ring shared by every dialer, so concurrent dials
-    // from separate channels race; one at a time they do not. Not measured.
+    // Opens every channel's connection before the scenario, all at once, and
+    // reports how long that took (not part of the scenario's latency). A
+    // throwaway probe channel first waits for the server and warms its call
+    // path, so the timed connections measure connection setup. Each
+    // connection's time is its first call (empty request).
     private static async Task PreconnectAsync()
     {
-        var sw = Stopwatch.StartNew();
-        foreach (var channel in _channels)
+        var probe = CreateChannel(_options.Url!.Authority);
+        try
         {
-            var client = new BenchmarkService.BenchmarkServiceClient(channel);
+            var probeClient = new BenchmarkService.BenchmarkServiceClient(probe);
             for (var attempt = 1; ; attempt++)
             {
                 try
                 {
-                    await client.UnaryCallAsync(new SimpleRequest(), deadline: DateTime.UtcNow.AddSeconds(30));
+                    await probeClient.UnaryCallAsync(new SimpleRequest(), deadline: DateTime.UtcNow.AddSeconds(30));
                     break;
                 }
                 catch (RpcException) when (attempt < 5)
@@ -518,7 +518,25 @@ class Program
                 }
             }
         }
-        Log($"Preconnected {_channels.Count} connection(s) in {sw.Elapsed.TotalSeconds:F1}s");
+        finally
+        {
+            (probe as IDisposable)?.Dispose();
+        }
+
+        var total = Stopwatch.StartNew();
+        var times = await Task.WhenAll(_channels.Select(async channel =>
+        {
+            await Task.Yield();
+            var sw = Stopwatch.StartNew();
+            await new BenchmarkService.BenchmarkServiceClient(channel)
+                .UnaryCallAsync(new SimpleRequest(), deadline: DateTime.UtcNow.AddSeconds(180));
+            return sw.Elapsed.TotalMilliseconds;
+        }));
+        var totalMs = total.Elapsed.TotalMilliseconds;
+        Array.Sort(times);
+        double Pct(double q) => times[Math.Min(times.Length - 1, (int)Math.Ceiling(q * times.Length) - 1)];
+        Log(FormattableString.Invariant(
+            $"Connected {times.Length} connection(s) concurrently: total {totalMs:F3} ms, p50 {Pct(0.50):F3} ms, p99 {Pct(0.99):F3} ms, max {times[^1]:F3} ms"));
     }
 
     private static ChannelBase CreateChannel(string target)

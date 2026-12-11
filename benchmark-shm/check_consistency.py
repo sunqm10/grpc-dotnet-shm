@@ -39,6 +39,12 @@ def index(path):
              r.get("concurrency_model", "multiplexed")): r for r in runs}
 
 
+def shm_profile(path):
+    """The file's SHM preset name; files from before presets are "default"."""
+    with open(path, encoding="utf-8") as f:
+        return (json.load(f).get("shm_profile") or {}).get("name", "default")
+
+
 def p50(run):
     return run["latency_us"]["p50"]
 
@@ -83,6 +89,11 @@ def main():
     if args.legacy:
         flagged = legacy(args)
     else:
+        pa, pb = shm_profile(args.a), shm_profile(args.b)
+        if pa != pb:
+            print(f"the two files use different SHM profiles ({pa} vs {pb}); they are not arms of one run")
+            sys.exit(2)
+        print(f"SHM profile: {pa}")
         d, e = index(args.a), index(args.b)
         shm = sorted(k for k in d if k[1] == "shm" and k in e)
         flagged = compare("default us", d, "equal us", e, shm, args.tolerance,
