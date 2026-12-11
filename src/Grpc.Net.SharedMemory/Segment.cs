@@ -1206,71 +1206,82 @@ public sealed partial class Segment : IDisposable
     {
         var ctlName = baseName + ShmConstants.ControlSegmentSuffix;
 
-        // Remove stale control segment from a previous crashed instance.
+        // Endpoint ownership. A second listener on a live endpoint must fail,
+        // and a crashed listener's leftovers must not block a restart.
         //
-        // On Windows, File.Delete fails if the file is memory-mapped by a live
-        // process, so TryRemoveSegment is safe — only orphaned files are removed.
+        // The listener holds an exclusive open of <control path>.owner for its
+        // whole lifetime (FileShare.None: a sharing-mode exclusive open on
+        // Windows, an exclusive flock on Linux); the OS releases it when the
+        // process dies. This must NOT be <control path>.lock: that file is the
+        // client exchange lock (gRFC G3 "Control segment"), which clients take
+        // with flock / LockFileEx for each CONNECT, and a listener holding it
+        // would block every client (a Go client polls it until its deadline).
         //
-        // On Linux, unlink succeeds even on mapped files. To prevent endpoint
-        // steal / split-brain we use an advisory lock file ({ctlName}.lock).
-        // The protocol is lock-first:
-        //   1. Atomically acquire exclusive ownership via the .lock file.
-        //      If another server holds it → throw "endpoint in use".
-        //   2. Only after the lock is held, remove any stale ctl file.
-        //   3. Create the new ctl segment.
-        // This eliminates the TOCTOU window: no server can see a ctl file
-        // without a lock because step 1 always precedes step 2-3.
-        FileStream? lockStream = null;
-
-        if (OperatingSystem.IsWindows())
+        // Order: own the endpoint first, then remove any stale control file,
+        // then create the new one - no second listener can observe a control
+        // file without the owner lock.
+        var controlPath = GenerateSegmentPath(ctlName);
+        FileStream ownerStream;
+        try
         {
-            TryRemoveSegment(ctlName);
+            ownerStream = new FileStream(
+                controlPath + ".owner", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
-        else
+        catch (IOException)
         {
-            // Step 1: Acquire exclusive lock. FileShare.None makes the open
-            // fail with IOException if any other process holds the file.
-            // FileMode.OpenOrCreate ensures the lock file is created atomically
-            // if it doesn't exist yet.
-            var lockPath = GenerateSegmentPath(ctlName) + ".lock";
-            try
-            {
-                lockStream = new FileStream(
-                    lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException)
-            {
-                // Lock held by another process → live server.
-                throw new IOException(
-                    $"SHM endpoint '{baseName}' is held by a live server. " +
-                    $"Cannot create a new control segment while another instance is active.");
-            }
-
-            // Step 2: We hold the lock. Any existing ctl file is stale (the
-            // previous holder either crashed or exited without cleanup).
-            TryRemoveSegment(ctlName);
+            throw new IOException(
+                $"SHM endpoint '{baseName}' is held by a live server. " +
+                $"Cannot create a new control segment while another instance is active.");
         }
 
-        // Step 3: Create the new control segment.
+        TryRemoveSegment(ctlName);
+
         Segment segment;
         try
         {
             segment = Create(ctlName, ShmConstants.MinRingCapacity, 0);
+
+            // The listener creates the exchange lock file with its control
+            // segment (restricted like the segment) and removes it at shutdown,
+            // but never holds the lock itself.
+            var lockPath = Synchronization.ControlExchangeLock.PathFor(controlPath);
+            using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+            }
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
         }
         catch
         {
-            // Delete before close to avoid lock file race (see Dispose).
-            if (lockStream != null)
-            {
-                try { File.Delete(lockStream.Name); } catch { }
-                lockStream.Dispose();
-            }
+            ReleaseOwner(ownerStream);
             throw;
         }
 
-        // Transfer lock ownership to the segment so it's held until Dispose().
-        segment._lockFileStream = lockStream;
+        segment._lockFileStream = ownerStream;
         return segment;
+    }
+
+    /// <summary>
+    /// Gives up endpoint ownership. On Linux the file is unlinked before the
+    /// descriptor is closed (the open descriptor keeps the flock), so no
+    /// newcomer can lock this inode and then lose it to our delete. Windows
+    /// cannot delete a file opened without delete sharing, so it closes first.
+    /// </summary>
+    private static void ReleaseOwner(FileStream ownerStream)
+    {
+        var path = ownerStream.Name;
+        if (!OperatingSystem.IsWindows())
+        {
+            try { File.Delete(path); } catch { }
+            try { ownerStream.Dispose(); } catch { }
+        }
+        else
+        {
+            try { ownerStream.Dispose(); } catch { }
+            try { File.Delete(path); } catch { }
+        }
     }
 
     /// <summary>
@@ -1359,16 +1370,18 @@ public sealed partial class Segment : IDisposable
             }
         }
 
-        // Release the advisory lock file (Linux endpoint-steal protection).
-        // Delete BEFORE closing: on Linux, unlinking an open file is safe
-        // (the fd keeps the lock alive). This prevents the race where
-        // process B opens the lock after A closes it, then A deletes B's
-        // lock, allowing C to create a fresh lock — split-brain.
+        // Listener shutdown: remove the client exchange lock file (the
+        // listener owns it but never holds it), then give up endpoint
+        // ownership last.
         if (_lockFileStream != null)
         {
-            var lockPath = _lockFileStream.Name;
-            try { File.Delete(lockPath); } catch { }
-            try { _lockFileStream.Dispose(); } catch { }
+            var ownerPath = _lockFileStream.Name;
+            if (ownerPath.EndsWith(".owner", StringComparison.Ordinal))
+            {
+                var controlPath = ownerPath[..^".owner".Length];
+                try { File.Delete(Synchronization.ControlExchangeLock.PathFor(controlPath)); } catch { }
+            }
+            ReleaseOwner(_lockFileStream);
             _lockFileStream = null;
         }
 
