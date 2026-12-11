@@ -18,6 +18,7 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Threading.Channels;
 using System.Net;
 
 namespace Grpc.Net.SharedMemory;
@@ -82,6 +83,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
         _maxStreams = maxStreams;
         _activeConnections = new ConcurrentDictionary<string, ShmConnection>();
         _disposeCts = new CancellationTokenSource();
+        _disposeToken = _disposeCts.Token;
         EndPoint = new ShmEndPoint(baseName);
 
         // Duplicate-server detection: if another listener is already
@@ -123,13 +125,83 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
     /// Accepts a new connection from a client.
     /// This implements the grpc-go-shmem connection handshake protocol.
     /// </summary>
+    /// <remarks>
+    /// The control exchange runs on one background loop (started by the
+    /// first call): it reads a CONNECT, creates the data segment and sends
+    /// ACCEPT, then goes straight on to the next CONNECT. Waiting for the
+    /// client to map the segment (and the optional security handshake)
+    /// happens per connection, concurrently; finished connections are
+    /// handed out here in completion order. Waiting inline used to
+    /// serialise every dial behind the previous client's segment open, so
+    /// 1000 concurrent dials took ~16 s.
+    /// </remarks>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new ShmConnection for this client.</returns>
     public async Task<ShmConnection> AcceptAsync(CancellationToken cancellationToken = default)
     {
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
-        var ct = linkedCts.Token;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        EnsureControlLoop();
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeToken);
+        try
+        {
+            return await _accepted.Reader.ReadAsync(linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException ex) when (ex.InnerException != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+        catch (ChannelClosedException)
+        {
+            throw new OperationCanceledException(linkedCts.Token);
+        }
+    }
+
+    private readonly Channel<ShmConnection> _accepted =
+        Channel.CreateUnbounded<ShmConnection>();
+    private CancellationToken _disposeToken;
+    private Thread? _controlLoop;
+
+    private void EnsureControlLoop()
+    {
+        if (Volatile.Read(ref _controlLoop) != null)
+        {
+            return;
+        }
+        var thread = new Thread(ControlLoop) { IsBackground = true, Name = "SHM control " + _baseName };
+        if (Interlocked.CompareExchange(ref _controlLoop, thread, null) == null)
+        {
+            thread.Start();
+        }
+    }
+
+    private void ControlLoop()
+    {
+        var ct = _disposeToken;
+        try
+        {
+            ControlLoopCore(ct);
+            _accepted.Writer.TryComplete();
+        }
+        catch (OperationCanceledException)
+        {
+            _accepted.Writer.TryComplete();
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+        {
+            // The control segment was torn down under the blocked read.
+            _ = ex;
+            _accepted.Writer.TryComplete();
+        }
+        catch (Exception ex)
+        {
+            _accepted.Writer.TryComplete(ex);
+        }
+    }
+
+    private void ControlLoopCore(CancellationToken ct)
+    {
         while (!ct.IsCancellationRequested)
         {
             // Read a frame from the control ring
@@ -137,7 +209,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
             Memory<byte> payload;
             try
             {
-                (frameHeader, payload) = await ReadControlFrameAsync(ct).ConfigureAwait(false);
+                (frameHeader, payload) = ReadControlFrameAsync(ct).GetAwaiter().GetResult();
             }
             catch (MalformedControlFrameException)
             {
@@ -172,7 +244,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
             catch (Exception ex)
             {
                 // Send REJECT with nonce = 0 (we couldn't decode it).
-                await SendRejectAsync(ex.Message, nonce: 0, ct).ConfigureAwait(false);
+                SendRejectAsync(ex.Message, nonce: 0, ct).GetAwaiter().GetResult();
                 continue;
             }
 
@@ -204,7 +276,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
             {
                 dataSegment?.Dispose();
                 Segment.TryRemoveSegment(segmentName);
-                await SendRejectAsync($"Failed to create segment: {ex.Message}", connectParams.clientNonce, ct).ConfigureAwait(false);
+                SendRejectAsync($"Failed to create segment: {ex.Message}", connectParams.clientNonce, ct).GetAwaiter().GetResult();
                 continue;
             }
 
@@ -214,8 +286,28 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
             // rejected any peer that did not advertise H2. Echo the
             // CONNECT nonce so the dialer can correlate this response
             // to its in-flight request.
-            await SendAcceptAsync(segmentName, connectParams.clientNonce, ct).ConfigureAwait(false);
+            try
+            {
+                SendAcceptAsync(segmentName, connectParams.clientNonce, ct).GetAwaiter().GetResult();
+            }
+            catch
+            {
+                dataSegment.Dispose();
+                Segment.TryRemoveSegment(segmentName);
+                throw;
+            }
 
+            // The rest of this connection's setup waits on the client;
+            // the next CONNECT does not.
+            // (CompleteAcceptAsync observes its own failures.)
+            _ = CompleteAcceptAsync(dataSegment, segmentName, connectParams.clientSingleStream, ct);
+        }
+    }
+
+    private async Task CompleteAcceptAsync(Segment dataSegment, string segmentName, bool clientSingleStream, CancellationToken ct)
+    {
+        try
+        {
             // Wait for client to map the segment
             try
             {
@@ -223,11 +315,11 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
                 await dataSegment.WaitForClientAsync(linked.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
                 dataSegment.Dispose();
                 Segment.TryRemoveSegment(segmentName);
-                continue;
+                return;
             }
 
             // Linux eventfd negotiation: after the opener has signalled it
@@ -265,7 +357,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
                     // the half-built connection on the floor here.
                     dataSegment.Dispose();
                     Segment.TryRemoveSegment(segmentName);
-                    continue;
+                    return;
                 }
             }
 
@@ -277,20 +369,30 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
                 connection.AuthInfo = authInfo;
                 // Propagate client's singleStreamMode request.
                 // Server decides in HandleConnectionAsync whether to honor it.
-                connection.SingleStreamMode = connectParams.clientSingleStream;
+                connection.SingleStreamMode = clientSingleStream;
             }
             catch
             {
                 dataSegment.Dispose();
                 Segment.TryRemoveSegment(segmentName);
-                throw;
+                return;
             }
 
             _activeConnections[segmentName] = connection;
-            return connection;
+            // A listener disposed meanwhile has already closed the
+            // connections it knew of; close this one too.
+            if (Volatile.Read(ref _disposed) != 0 || !_accepted.Writer.TryWrite(connection))
+            {
+                if (_activeConnections.TryRemove(segmentName, out _))
+                {
+                    connection.Dispose();
+                }
+            }
         }
-
-        throw new OperationCanceledException(ct);
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"ShmControlListener: accept of {segmentName} failed: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -509,6 +611,11 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         _disposeCts.Cancel();
+        _accepted.Writer.TryComplete();
+
+        // Let the control loop leave its blocked ring read (it observes the
+        // cancelled token) before the rings it reads are torn down.
+        _controlLoop?.Join(TimeSpan.FromSeconds(5));
 
         // Close control segment
         _controlRx.Dispose();
@@ -525,7 +632,9 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
         }
         _activeConnections.Clear();
 
-        _disposeCts.Dispose();
+        // Connections still completing their setup end on the cancelled
+        // token and close themselves. _disposeCts is left undisposed for
+        // them: they may still link to its token.
     }
 
     /// <inheritdoc/>
@@ -534,6 +643,11 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         _disposeCts.Cancel();
+        _accepted.Writer.TryComplete();
+
+        // Let the control loop leave its blocked ring read (it observes the
+        // cancelled token) before the rings it reads are torn down.
+        _controlLoop?.Join(TimeSpan.FromSeconds(5));
 
         // Close control segment
         _controlRx.Dispose();
@@ -550,7 +664,9 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
         }
         _activeConnections.Clear();
 
-        _disposeCts.Dispose();
+        // Connections still completing their setup end on the cancelled
+        // token and close themselves. _disposeCts is left undisposed for
+        // them: they may still link to its token.
     }
 }
 
