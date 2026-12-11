@@ -93,15 +93,13 @@ public class FlowControlProfileTests
     }
 
     /// <summary>
-    /// When the server goes away mid-call, the client should fail its
-    /// in-flight calls by itself, without the application disposing the
-    /// channel. It currently does not: the client connection is marked closed
-    /// (both rings closed) but its active streams are never completed, so the
-    /// callers wait until their deadline, or forever without one. Reproduces
-    /// at the default flow-control profile as well.
+    /// When the server goes away mid-call, the client fails its in-flight
+    /// calls by itself, as Unavailable, without the application disposing the
+    /// channel. It used to mark the connection closed (both rings closed) but
+    /// never complete its streams, so the callers waited for their deadline,
+    /// or forever without one.
     /// </summary>
     [Test]
-    [Ignore("Known defect, not yet fixed: in-flight calls are not failed when the server closes the connection.")]
     public void ServerClose_InFlightCallsFailWithoutLocalDispose()
     {
         RunScenario("dispose-midflight",

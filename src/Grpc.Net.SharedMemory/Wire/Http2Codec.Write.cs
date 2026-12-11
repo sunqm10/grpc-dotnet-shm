@@ -164,9 +164,26 @@ internal static partial class Http2Codec
     private static void WriteH2GoAway(ShmRing ring, FrameHeader header,
         ReadOnlySpan<byte> p1, ReadOnlySpan<byte> p2, CancellationToken ct)
     {
-        var debugLen = p1.Length + p2.Length;
+        // Internal GoAway payload: 4-byte Last-Stream-ID, then the debug data
+        // (ShmConnection.EncodeGoAwayPayload). GOAWAY is rare: flatten it.
+        var internalPayload = new byte[p1.Length + p2.Length];
+        p1.CopyTo(internalPayload);
+        p2.CopyTo(internalPayload.AsSpan(p1.Length));
+        uint lastStreamId = 0;
+        if (internalPayload.Length >= 4)
+        {
+            lastStreamId = BinaryPrimitives.ReadUInt32BigEndian(internalPayload) & 0x7FFFFFFFu;
+            p1 = internalPayload.AsSpan(4);
+        }
+        else
+        {
+            p1 = internalPayload;
+        }
+        p2 = ReadOnlySpan<byte>.Empty;
+
+        var debugLen = p1.Length;
         Span<byte> head = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt32BigEndian(head[..4], 0);
+        BinaryPrimitives.WriteUInt32BigEndian(head[..4], lastStreamId);
         BinaryPrimitives.WriteUInt32BigEndian(head.Slice(4, 4), (uint)Http2ErrorCode.NoError);
 
         var totalLen = 8 + debugLen;

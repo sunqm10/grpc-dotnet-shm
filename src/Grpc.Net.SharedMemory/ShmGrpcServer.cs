@@ -318,7 +318,9 @@ public sealed class ShmGrpcServer : IAsyncDisposable
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                await SendErrorTrailersAsync(stream, StatusCode.Cancelled, "Server shutting down",
+                // The client did not cancel: the server is going away, which
+                // gRPC reports as Unavailable.
+                await SendErrorTrailersAsync(stream, StatusCode.Unavailable, "Server shutting down",
                     context.ResponseTrailersOrNull);
             }
             catch (OperationCanceledException)

@@ -619,7 +619,11 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         for (var i = _connections.Count - 1; i >= 0; i--)
         {
             var conn = _connections[i];
-            if (conn.IsClosed || conn.State == ShmConnectionState.Closed)
+            // A connection that received GOAWAY is no longer offered (it is
+            // closed to new streams) but must not be disposed while the
+            // streams the server will still finish are running; it is
+            // disposed once it has drained (OnConnectionClosed).
+            if (conn.CanBeDisposed)
             {
                 _connections.RemoveAt(i);
                 Interlocked.Increment(ref _connectionsClosed);

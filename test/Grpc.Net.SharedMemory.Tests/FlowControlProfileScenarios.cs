@@ -396,12 +396,14 @@ public static class FlowControlProfileScenarios
         var peerGrace = TimeSpan.FromMilliseconds(Int(o, "peer-grace-ms", 500));
 
         long completed = 0, failedAsExpected = 0;
+        string? wrongStatus = null;
         for (var iter = 0; iter < iterations; iter++)
         {
             var endpoint = await StartServerAsync(singleStream);
             var (handler, channel) = Connect(endpoint.Name, singleStream);
             var invoker = channel.CreateCallInvoker();
             using var stopCalls = new CancellationTokenSource();
+            var serverClose = iter % 2 == 1;
 
             var workers = Enumerable.Range(0, concurrency).Select(worker => Task.Run(async () =>
             {
@@ -419,6 +421,14 @@ public static class FlowControlProfileScenarios
                     {
                         // The connection is being torn down under the call.
                         Interlocked.Increment(ref failedAsExpected);
+                        // When the server goes away on its own, a call must fail
+                        // as Unavailable (connection lost), not hang, not Internal.
+                        if (requirePeerCloseDetection && serverClose
+                            && !(ex is RpcException { StatusCode: StatusCode.Unavailable }))
+                        {
+                            wrongStatus ??= $"{ex.GetType().Name}: {ex.Message}" +
+                                (Environment.GetEnvironmentVariable("FCPROFILE_DIAG") == "1" ? "\n" + ex : "");
+                        }
                         return;
                     }
                 }
@@ -427,7 +437,6 @@ public static class FlowControlProfileScenarios
             // Let traffic build up so the writer has queued and parked frames,
             // then close: client side on even iterations, server side on odd.
             await Task.Delay(rng.Next(20, 250));
-            var serverClose = iter % 2 == 1;
             var teardown = serverClose
                 ? endpoint.DisposeAsync().AsTask()
                 : Task.Run(() => { handler.Dispose(); });
@@ -468,6 +477,11 @@ public static class FlowControlProfileScenarios
             await endpoint.DisposeAsync();
         }
 
+        if (wrongStatus != null)
+        {
+            Console.WriteLine($"FAIL a call ended with something other than Unavailable after the server went away: {wrongStatus}");
+            return ExitFailed;
+        }
         Console.WriteLine($"OK iterations={iterations} completedCalls={completed} abortedCalls={failedAsExpected}");
         return ExitOk;
     }
