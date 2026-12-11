@@ -567,6 +567,9 @@ def main():
             sys.exit(f"refusing to resume {opt.out}: measured on '{prev['toolchain']}', now '{meta['toolchain']}'")
         meta["started_utc"] = prev.get("started_utc", meta["started_utc"])
         meta["blocks_started_utc"] = prev.get("blocks_started_utc", [])
+        # Provenance notes added between runs must survive a resume.
+        if prev.get("remeasured"):
+            meta["remeasured"] = prev["remeasured"]
         meta["runs"] = prev.get("runs", [])
         if prev.get("skipped"):
             meta["skipped"] = prev["skipped"]

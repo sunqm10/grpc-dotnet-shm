@@ -245,6 +245,9 @@ static class MatrixRunner
                 // Keep when the file was started; record when each block started.
                 if (root.TryGetProperty("started_utc", out var su) && su.GetString() is { } firstStart)
                     meta["started_utc"] = firstStart;
+                // Provenance notes added between runs must survive a resume.
+                if (root.TryGetProperty("remeasured", out var rm))
+                    meta["remeasured"] = JsonSerializer.Deserialize<object>(rm.GetRawText());
                 if (root.TryGetProperty("blocks_started_utc", out var bs))
                     blocks.AddRange(bs.EnumerateArray().Select(x => x.GetString()!));
                 if (prevCommit != null && prevCommit != (string?)meta["commit"])

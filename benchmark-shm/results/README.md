@@ -58,7 +58,7 @@ cannot exist: one connection carries at most 100 streams on both transports.
 
 What this says:
 
-- **Large messages: SHM is faster at every concurrency up to 100**, 1.5-8x,
+- **Large messages: SHM is faster at every concurrency up to 100**, 1.4-8.1x,
   with settings equalised.
 - **Small messages depend on how connections are used.**
   - One call in flight on few connections: SHM is much faster, 3.2-3.4x unary

@@ -7642,5 +7642,29 @@
     "uds/streaming/4194304B/c100/clients: not in matrix: at concurrency >= 100 only payloads up to 65536 B run (total run time; scaling shows in small messages)",
     "shm/streaming/4194304B/c1000/clients: not in matrix: at concurrency >= 100 only payloads up to 65536 B run (total run time; scaling shows in small messages)",
     "uds/streaming/4194304B/c1000/clients: not in matrix: at concurrency >= 100 only payloads up to 65536 B run (total run time; scaling shows in small messages)"
+  ],
+  "remeasured": [
+    {
+      "utc": "2026-12-10T10:56:44Z",
+      "cells": [
+        "shm/unary/1024B/c1/clients",
+        "uds/unary/1024B/c1/clients",
+        "shm/unary/1024B/c10/clients",
+        "uds/unary/1024B/c10/clients",
+        "shm/unary/1024B/c100/clients",
+        "uds/unary/1024B/c100/clients",
+        "shm/unary/1024B/c1000/clients",
+        "uds/unary/1024B/c1000/clients",
+        "shm/unary/16384B/c1/clients",
+        "uds/unary/16384B/c1/clients",
+        "shm/unary/16384B/c10/clients",
+        "uds/unary/16384B/c10/clients",
+        "shm/unary/16384B/c100/clients",
+        "uds/unary/16384B/c100/clients",
+        "shm/unary/16384B/c1000/clients",
+        "uds/unary/16384B/c1000/clients"
+      ],
+      "reason": "clients unary 1 KiB and 16 KiB: UDS as well as SHM ran 1.5-3x slow between 2026-12-10 04:12Z and 05:17Z (machine disturbed); both arms of both groups re-measured as adjacent blocks (10:56Z-12:20Z), same commit and runtime. This note was dropped by the driver when it resumed the file and restored afterwards."
+    }
   ]
 }
