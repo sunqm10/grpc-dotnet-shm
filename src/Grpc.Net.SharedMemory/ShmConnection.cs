@@ -630,17 +630,9 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
 
     internal void RemoveStream(uint streamId)
     {
-        if (_streams.TryRemove(streamId, out _))
+        if (_streams.TryRemove(streamId, out var removed))
         {
-            if (_isClient)
-            {
-                Interlocked.Decrement(ref _clientStreamCount);
-            }
-            else
-            {
-                Interlocked.Decrement(ref _serverStreamCount);
-            }
-
+            ReleaseStreamSlot(removed);
             StreamRemoved?.Invoke(streamId);
         }
     }
@@ -983,10 +975,11 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                 return;
             }
 
-            // Check if draining
+            // Check if draining: a stream arriving after our GOAWAY was not
+            // processed (gRFC G3 "Stream lifecycle").
             if (_draining || Volatile.Read(ref _goAwaySent) != 0 || _goAwayReceived)
             {
-                RejectStream(streamId, "transport is draining");
+                RefuseStream(streamId);
                 payload.Release();
                 return;
             }
@@ -995,9 +988,12 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             // (mirrors client-side enforcement) instead of
             // _streams.Count to avoid the all-bucket Monitor.Enter that
             // dominated the server-side profile at N=1000.
+            // gRFC G3 "Stream lifecycle": an excess stream is refused with
+            // RST_STREAM(REFUSED_STREAM) - evidence it was not processed, so the
+            // client may retry it - never by failing the connection.
             if (Volatile.Read(ref _serverStreamCount) >= (int)_maxConcurrentStreams)
             {
-                RejectStream(streamId, "max concurrent streams exceeded");
+                RefuseStream(streamId);
                 payload.Release();
                 return;
             }
@@ -1094,6 +1090,47 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     /// <summary>
     /// Rejects a stream by sending TRAILERS with an error.
     /// </summary>
+    /// <summary>
+    /// Refuses a stream the server will not process: RST_STREAM(REFUSED_STREAM).
+    /// </summary>
+    private void RefuseStream(uint streamId)
+    {
+        try
+        {
+            var code = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(code, (uint)Wire.Http2ErrorCode.RefusedStream);
+            SendFrame(FrameType.Cancel, streamId, 0, code);
+        }
+        catch
+        {
+            // Best effort: the connection is closing.
+        }
+    }
+
+    /// <summary>
+    /// Frees a stream's slot in the concurrent-stream count, once. Streams count
+    /// while open or half-closed (RFC 7540 5.1.2); a server stream is closed
+    /// when it sends END_STREAM having received the client's, and must stop
+    /// counting BEFORE its trailers reach the ring - otherwise the client, which
+    /// frees its own slot on reading them, can open a new stream that the
+    /// server still counts and refuses.
+    /// </summary>
+    internal void ReleaseStreamSlot(ShmGrpcStream stream)
+    {
+        if (!stream.TryMarkSlotReleased())
+        {
+            return;
+        }
+        if (_isClient)
+        {
+            Interlocked.Decrement(ref _clientStreamCount);
+        }
+        else
+        {
+            Interlocked.Decrement(ref _serverStreamCount);
+        }
+    }
+
     private void RejectStream(uint streamId, string message)
     {
         try
