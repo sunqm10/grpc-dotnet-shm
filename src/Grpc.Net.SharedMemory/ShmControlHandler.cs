@@ -124,6 +124,66 @@ public sealed class ShmControlHandler : HttpMessageHandler
     /// <inheritdoc/>
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        // A stream the server refused with REFUSED_STREAM was not processed
+        // (gRFC G3 "Stream lifecycle"), so it is safe to send again - as
+        // SocketsHttpHandler does for HTTP/2. Only requests whose body can be
+        // produced again are retried: unary-shaped content is re-serialized
+        // from the request message; a streaming body is written by the
+        // application as it goes and cannot be replayed, so its refusal is
+        // surfaced (gRPC Unavailable) for the client's retry policy.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await SendAttemptAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (attempt < s_refusedRetryBackoff.Length
+                && !cancellationToken.IsCancellationRequested
+                && IsRefusedStream(ex)
+                && IsUnaryContent(request.Content))
+            {
+                Interlocked.Increment(ref s_refusedRetries);
+                await Task.Delay(s_refusedRetryBackoff[attempt], cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static readonly TimeSpan[] s_refusedRetryBackoff =
+        [TimeSpan.Zero, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(50)];
+
+    private static long s_refusedRetries;
+
+    /// <summary>Unary-shaped requests retried after REFUSED_STREAM (diagnostics/tests).</summary>
+    internal static long RefusedStreamRetries => Interlocked.Read(ref s_refusedRetries);
+
+    private static bool IsRefusedStream(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+        {
+            if (e is HttpProtocolException { ErrorCode: (long)Wire.Http2ErrorCode.RefusedStream })
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// grpc-dotnet's unary request contents (PushUnaryContent, UnaryContent,
+    /// WinHttpUnaryContent) write a single message from the request object and
+    /// can be serialized again.
+    /// </summary>
+    private static bool IsUnaryContent(HttpContent? content)
+    {
+        var contentTypeName = content?.GetType().Name;
+        return contentTypeName != null
+            && (contentTypeName.StartsWith("PushUnaryContent", StringComparison.Ordinal)
+                || contentTypeName.StartsWith("UnaryContent", StringComparison.Ordinal)
+                || contentTypeName.StartsWith("WinHttpUnaryContent", StringComparison.Ordinal));
+    }
+
+    private async Task<HttpResponseMessage> SendAttemptAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
         ShmGrpcStream stream;
@@ -264,11 +324,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
         // today's behaviour: send Headers eagerly so the server can
         // start processing as soon as the first DATA arrives, not after
         // the client has flushed its body.
-        var contentTypeName = request.Content?.GetType().Name;
-        var isUnary = contentTypeName != null
-            && (contentTypeName.StartsWith("PushUnaryContent", StringComparison.Ordinal)
-                || contentTypeName.StartsWith("UnaryContent", StringComparison.Ordinal)
-                || contentTypeName.StartsWith("WinHttpUnaryContent", StringComparison.Ordinal));
+        var isUnary = IsUnaryContent(request.Content);
         if (isUnary) Interlocked.Increment(ref s_unaryRequests);
         else Interlocked.Increment(ref s_streamingRequests);
 

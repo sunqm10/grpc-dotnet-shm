@@ -174,12 +174,13 @@ public static class FlowControlProfileScenarios
         return new Endpoint { Name = name, Server = server, ServerCts = cts, ServerTask = task };
     }
 
-    private static (ShmControlHandler Handler, GrpcChannel Channel) Connect(string name, bool singleStream)
+    private static (ShmControlHandler Handler, GrpcChannel Channel) Connect(string name, bool singleStream, int maxConnections = 0)
     {
         var handler = new ShmControlHandler(name, new ShmClientTransportOptions
         {
             SingleStreamMode = singleStream,
             ConnectTimeout = TimeSpan.FromSeconds(10),
+            MaxConnectionCount = maxConnections,
         });
         var channel = GrpcChannel.ForAddress("http://localhost", new GrpcChannelOptions
         {
@@ -290,7 +291,7 @@ public static class FlowControlProfileScenarios
         var callTimeout = TimeSpan.FromSeconds(Int(o, "call-timeout-s", 10));
 
         await using var endpoint = await StartServerAsync(singleStream);
-        var (handler, channel) = Connect(endpoint.Name, singleStream);
+        var (handler, channel) = Connect(endpoint.Name, singleStream, Int(o, "max-connections", 0));
         using var _h = handler;
         using var _c = channel;
         var invoker = channel.CreateCallInvoker();

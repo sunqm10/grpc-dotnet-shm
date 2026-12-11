@@ -1390,6 +1390,7 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
             Metadata = ConvertMetadata(metadata)
         };
 
+        ReleaseSlotBeforeTrailers();
         // Round-7 PR-B: object-passthrough inline write.
         writer.WriteInlineTrailersFrame(StreamId, _trailers, default);
         Volatile.Write(ref _halfCloseSent, 1);
@@ -1413,6 +1414,7 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
             Metadata = ConvertMetadata(metadata)
         };
 
+        ReleaseSlotBeforeTrailers();
         // Round-8 PR-D: queued/async fallback uses the object passthrough
         // path. Inline single-stream fast path (SendTrailersInline) was
         // already PR-B; this covers the multi-stream / N>1 fallback.
@@ -2177,6 +2179,22 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
             switch (frame.Type)
             {
                 case FrameType.Cancel:
+                    if (IsClientStream && frame.Flags == (byte)Wire.Http2ErrorCode.RefusedStream)
+                    {
+                        // REFUSED_STREAM: the server did not process this
+                        // stream. Not a cancellation (which would surface as
+                        // Cancelled): end it with the HTTP/2 error, which gRPC
+                        // reports as Unavailable, and let the handler retry it.
+                        WasRefused = true;
+                        _sendQuotaWake.Set();
+                        frame.ReturnToPool();
+                        ownsFrame = false;
+                        _inboundFrames.Writer.TryComplete(new HttpProtocolException(
+                            (long)Wire.Http2ErrorCode.RefusedStream,
+                            "The server refused the stream (REFUSED_STREAM); it was not processed.", null));
+                        _connection.RemoveStream(StreamId);
+                        break;
+                    }
                     _cancelled = true;
                     CancelCancellationToken();
                     // BUG-FIX (round-10 GPT-5.5 #2): wake any sender
@@ -2573,6 +2591,30 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
     }
 
     private ShmConnectionLostException? _connectionLoss;
+
+    private int _slotReleased;
+
+    /// <summary>First caller wins; see <see cref="ShmConnection.ReleaseStreamSlot"/>.</summary>
+    internal bool TryMarkSlotReleased() => Interlocked.Exchange(ref _slotReleased, 1) == 0;
+
+    /// <summary>
+    /// Server side: the stream closes when it sends END_STREAM after the
+    /// client's END_STREAM, so its slot is freed before the trailers are
+    /// written (see <see cref="ShmConnection.ReleaseStreamSlot"/>).
+    /// </summary>
+    private void ReleaseSlotBeforeTrailers()
+    {
+        if (!IsClientStream && _halfCloseReceived)
+        {
+            _connection.ReleaseStreamSlot(this);
+        }
+    }
+
+    /// <summary>
+    /// True when the server refused this stream with REFUSED_STREAM: it was not
+    /// processed and may be retried.
+    /// </summary>
+    internal bool WasRefused { get; private set; }
 
     private void ThrowIfConnectionLost()
     {

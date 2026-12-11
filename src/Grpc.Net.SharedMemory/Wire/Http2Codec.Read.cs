@@ -1496,7 +1496,10 @@ internal static partial class Http2Codec
         }
 
         // Drain payload (4 bytes error code; we don't propagate the code).
-        var _drain = ring.ReserveRead(payloadLen, ct);
+        var codeReservation = ring.ReserveRead(payloadLen, ct);
+        Span<byte> codeBytes = stackalloc byte[4];
+        CopyFromReservationSlice(codeReservation, 0, codeBytes);
+        var errorCode = BinaryPrimitives.ReadUInt32BigEndian(codeBytes);
         ring.CommitReadRaw(baseCommitReadIdx, Http2FrameHeader.Size + payloadLen);
 
         // Clean up all per-stream state. A pending LPM accumulator may still
@@ -1519,7 +1522,10 @@ internal static partial class Http2Codec
             pendingAcc!.Reset();
         }
 
-        var hdr = new FrameHeader(FrameType.Cancel, streamId, 0, 0);
+        // The internal Cancel frame carries the RST_STREAM error code in its
+        // flags byte (HTTP/2 error codes are below 256), so a stream can tell
+        // REFUSED_STREAM - "not processed" - from an ordinary CANCEL.
+        var hdr = new FrameHeader(FrameType.Cancel, streamId, 0, (byte)Math.Min(errorCode, 0xFFu));
         return (hdr, FramePayload.Empty);
     }
 
