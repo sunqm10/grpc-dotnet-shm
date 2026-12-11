@@ -78,6 +78,7 @@ public sealed class ShmHttpHandler : DelegatingHandler
                 $"Control segment '{ctlName}' not found.");
         }
 
+        Synchronization.ControlExchangeLock? exchangeLock = null;
         try
         {
             // Wait for server to be ready
@@ -86,6 +87,10 @@ public sealed class ShmHttpHandler : DelegatingHandler
             // Control rings: Ring A = client→server, Ring B = server→client
             var ctlTx = ctlSegment.RingA;
             var ctlRx = ctlSegment.RingB;
+
+            // Exchange lock (gRFC G3 "Control segment"); see ShmControlHandler.
+            exchangeLock = await Synchronization.ControlExchangeLock.AcquireAsync(
+                Synchronization.ControlExchangeLock.PathFor(ctlSegment.FilePath), cancellationToken).ConfigureAwait(false);
 
             // Send CONNECT request with a fresh per-CONNECT correlation
             // nonce. Server echoes it in ACCEPT/REJECT so we can detect
@@ -112,6 +117,9 @@ public sealed class ShmHttpHandler : DelegatingHandler
                             // Stale ACCEPT for a different dialer; skip.
                             continue;
                         }
+
+                        exchangeLock.Dispose();
+                        exchangeLock = null;
 
                         // Open the data segment
                         var dataSegment = Segment.Open(dataSegmentName);
@@ -156,6 +164,7 @@ public sealed class ShmHttpHandler : DelegatingHandler
         }
         finally
         {
+            exchangeLock?.Dispose();
             // Unmap but don't close — server keeps the control segment
             ctlSegment.UnmapWithoutClose();
         }

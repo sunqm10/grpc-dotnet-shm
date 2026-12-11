@@ -419,6 +419,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
             throw new InvalidOperationException($"Server not listening on segment '{_baseName}'. Control segment '{ctlName}' not found.");
         }
 
+        Synchronization.ControlExchangeLock? exchangeLock = null;
         try
         {
             // Wait for server to be ready
@@ -427,6 +428,14 @@ public sealed class ShmControlHandler : HttpMessageHandler
             // Control rings: Ring A is client→server (we write), Ring B is server→client (we read)
             var ctlTx = ctlSegment.RingA;
             var ctlRx = ctlSegment.RingB;
+
+            // gRFC G3 "Control segment": the active client alone writes Ring A
+            // and consumes Ring B, under the interprocess exchange lock, held
+            // until its complete response arrives or it is canceled (ct carries
+            // the setup deadline). Without it, concurrent dialers interleave
+            // CONNECT bytes and consume each other's responses.
+            exchangeLock = await Synchronization.ControlExchangeLock.AcquireAsync(
+                Synchronization.ControlExchangeLock.PathFor(ctlSegment.FilePath), ct).ConfigureAwait(false);
 
             // Send CONNECT request with preferred ring capacity from client options.
             // Server will negotiate: Min(clientPreferred, serverMax). Value 0 = use server default.
@@ -461,6 +470,11 @@ public sealed class ShmControlHandler : HttpMessageHandler
                             // and keep reading for OUR response.
                             continue;
                         }
+
+                        // Our response is consumed: release the exchange lock
+                        // before opening the data segment, as the gRFC orders it.
+                        exchangeLock.Dispose();
+                        exchangeLock = null;
 
                         // Open the data segment
                         var dataSegment = Segment.Open(dataSegmentName);
@@ -553,6 +567,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
         }
         finally
         {
+            exchangeLock?.Dispose();
             ctlSegment.Dispose();
         }
     }

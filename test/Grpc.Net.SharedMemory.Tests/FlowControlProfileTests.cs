@@ -131,7 +131,7 @@ public class FlowControlProfileTests
             "--concurrency", "8", "--payload", "65536", "--seconds", "3", "--min-calls", "1");
     }
 
-    private static void RunScenario(string scenario, Dictionary<string, string?> env, params string[] args)
+    internal static string RunScenario(string scenario, Dictionary<string, string?> env, params string[] args)
     {
         var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
         if (string.IsNullOrEmpty(host) || !File.Exists(host))
@@ -189,5 +189,6 @@ public class FlowControlProfileTests
         Assert.That(exited, Is.True, $"Scenario process did not exit within 3 minutes (killed).\n{output}");
         Assert.That(process.ExitCode, Is.EqualTo(FlowControlProfileScenarios.ExitOk),
             $"Scenario '{scenario}' exited with {process.ExitCode}.\n{output}");
+        return output;
     }
 }

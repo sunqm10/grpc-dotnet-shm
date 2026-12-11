@@ -78,6 +78,7 @@ public static class FlowControlProfileScenarios
             {
                 "concurrent-unary" => ConcurrentUnaryAsync(options).GetAwaiter().GetResult(),
                 "dispose-midflight" => DisposeMidflightAsync(options).GetAwaiter().GetResult(),
+                "dial" => DialAsync(options).GetAwaiter().GetResult(),
                 var other => throw new ArgumentException($"unknown scenario '{other}'"),
             };
         }
@@ -121,7 +122,7 @@ public static class FlowControlProfileScenarios
     private static readonly Method<BytesValue, BytesValue> s_echo =
         new(MethodType.Unary, "test.FlowControlProfile", "Echo", s_marshaller, s_marshaller);
 
-    private sealed class Endpoint : IAsyncDisposable
+    internal sealed class Endpoint : IAsyncDisposable
     {
         public required string Name { get; init; }
         public required ShmGrpcServer Server { get; init; }
@@ -145,7 +146,7 @@ public static class FlowControlProfileScenarios
         }
     }
 
-    private static async Task<Endpoint> StartServerAsync(bool singleStream)
+    internal static async Task<Endpoint> StartServerAsync(bool singleStream)
     {
         var name = $"fcprofile_{Guid.NewGuid():N}";
         Segment.TryRemoveSegment(name);
@@ -198,6 +199,80 @@ public static class FlowControlProfileScenarios
             bytes[k] = (byte)(k * 31 + seed);
         }
         return new BytesValue { Value = ByteString.CopyFrom(bytes) };
+    }
+
+    /// <summary>
+    /// Opens N independent clients (each its own handler and connection) to an
+    /// existing server segment at the same moment, makes one call on each, and
+    /// prints every client's data segment name. Used by the concurrent-dial
+    /// tests to hammer one control segment from several processes at once.
+    /// </summary>
+    internal static async Task<int> DialAsync(Dictionary<string, string> o)
+    {
+        var segment = o["segment"];
+        var clients = Int(o, "clients", 8);
+        var startAt = o.TryGetValue("start-at-ms", out var sa) ? long.Parse(sa) : 0;
+        var names = await DialConcurrentlyAsync(segment, clients, startAt);
+        foreach (var n in names)
+        {
+            Console.WriteLine($"SEGMENT {n}");
+        }
+        Console.WriteLine($"OK clients={clients}");
+        return ExitOk;
+    }
+
+    /// <summary>
+    /// Dials <paramref name="clients"/> separate handlers concurrently (after
+    /// waiting until <paramref name="startAtUnixMs"/> if given), one unary call
+    /// each, and returns the data segment name each one was bound to.
+    /// </summary>
+    internal static async Task<List<string>> DialConcurrentlyAsync(string segment, int clients, long startAtUnixMs = 0)
+    {
+        var handlers = new List<ShmControlHandler>();
+        var channels = new List<GrpcChannel>();
+        try
+        {
+            for (var i = 0; i < clients; i++)
+            {
+                var (handler, channel) = Connect(segment, singleStream: false);
+                handlers.Add(handler);
+                channels.Add(channel);
+            }
+            var wait = startAtUnixMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (wait > 0)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(wait));
+            }
+            var request = Payload(64, 1);
+            await Task.WhenAll(channels.Select(c => Task.Run(async () =>
+            {
+                var response = await c.CreateCallInvoker()
+                    .AsyncUnaryCall(s_echo, null, new CallOptions(deadline: DateTime.UtcNow.AddSeconds(60)), request).ResponseAsync;
+                if (!response.Value.Span.SequenceEqual(request.Value.Span))
+                {
+                    throw new InvalidOperationException("echo mismatch");
+                }
+            })));
+            return handlers.Select(BoundSegmentName).ToList();
+        }
+        finally
+        {
+            foreach (var c in channels) c.Dispose();
+            foreach (var h in handlers) h.Dispose();
+        }
+    }
+
+    /// <summary>Name of the data segment a (pooled) handler's connection is bound to.</summary>
+    private static string BoundSegmentName(ShmControlHandler handler)
+    {
+        const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        static object? Get(object o, string name) =>
+            (object?)o.GetType().GetField(name, F)?.GetValue(o) ?? o.GetType().GetProperty(name, F)?.GetValue(o);
+        var pool = Get(handler, "_pool") ?? throw new InvalidOperationException("no pool");
+        var first = ((System.Collections.IEnumerable)Get(pool, "_connections")!).Cast<object>().Single();
+        var connection = Get(first, "_connection")!;
+        return (string)Get(connection, "Name")!;
     }
 
     /// <summary>
