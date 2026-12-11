@@ -83,6 +83,42 @@ public class ControlExchangeLockTests
     }
 
     /// <summary>
+    /// Dialers in one process hand the exchange lock to each other directly.
+    /// They used to meet only by polling the OS lock every 5 ms, which
+    /// Task.Delay rounds up to the 15.6 ms timer tick on Windows: concurrent
+    /// dials completed about one per tick (1000 clients: ~16 s).
+    /// </summary>
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task ExchangeLock_ReleasedInProcess_IsHandedToTheNextWaiterAtOnce()
+    {
+        var lockPath = Path.Combine(Path.GetTempPath(), $"grpc_shm_test_xlock_{Guid.NewGuid():N}.lock");
+        try
+        {
+            var handoffs = new List<double>();
+            var held = await ControlExchangeLock.AcquireAsync(lockPath, CancellationToken.None);
+            for (var i = 0; i < 21; i++)
+            {
+                var next = ControlExchangeLock.AcquireAsync(lockPath, CancellationToken.None);
+                await Task.Delay(20);
+                Assert.That(next.IsCompleted, Is.False, "The lock was acquired while held.");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                held.Dispose();
+                held = await next;
+                handoffs.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            held.Dispose();
+            handoffs.Sort();
+            Assert.That(handoffs[handoffs.Count / 2], Is.LessThan(2.0),
+                $"median hand-off {handoffs[handoffs.Count / 2]:F2} ms (all: {string.Join(", ", handoffs.Select(h => h.ToString("F1")))})");
+        }
+        finally
+        {
+            try { File.Delete(lockPath); } catch { }
+        }
+    }
+
+    /// <summary>
     /// The listener must not hold up the next client while an accepted one
     /// is still opening its data segment. It used to wait (up to 30 s) for
     /// each client's ClientReady before reading the next CONNECT, which made

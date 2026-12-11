@@ -54,8 +54,18 @@ internal sealed partial class ControlExchangeLock : IDisposable
     /// <summary>Retry interval while another client holds the lock (as in Go).</summary>
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(5);
 
+    // Dialers in one process queue on an in-process gate per lock file
+    // before they poll the OS lock, so a release hands the lock to the next
+    // local dialer at once. Polling alone serialised local dialers on the
+    // poll interval, which Task.Delay rounds up to the 15.6 ms timer tick on
+    // Windows: 1000 concurrent clients took ~16 s to connect. Dialers in
+    // other processes (.NET or Go) still meet on the OS lock.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> s_localGates =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private SafeFileHandle? _windowsHandle;
     private int _linuxFd = -1;
+    private SemaphoreSlim? _localGate;
 
     private ControlExchangeLock()
     {
@@ -70,7 +80,9 @@ internal sealed partial class ControlExchangeLock : IDisposable
     /// </summary>
     internal static async Task<ControlExchangeLock> AcquireAsync(string lockPath, CancellationToken cancellationToken)
     {
-        var exchangeLock = new ControlExchangeLock();
+        var gate = s_localGates.GetOrAdd(Path.GetFullPath(lockPath), static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var exchangeLock = new ControlExchangeLock { _localGate = gate };
         try
         {
             exchangeLock.Open(lockPath);
@@ -171,6 +183,8 @@ internal sealed partial class ControlExchangeLock : IDisposable
             LinuxFlock(fd, LOCK_UN);
             LinuxClose(fd);
         }
+
+        Interlocked.Exchange(ref _localGate, null)?.Release();
     }
 
     private const int EINTR = 4;
