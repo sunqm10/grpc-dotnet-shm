@@ -1040,9 +1040,16 @@ internal sealed class ShmFrameWriter : IDisposable
                 }
             }
         }
-        catch (InvalidOperationException)
+#pragma warning disable CA1031 // Best-effort path after a timeout: nothing here may throw.
+        catch (Exception)
+#pragma warning restore CA1031
         {
-            // Concurrent Dictionary mutation during the walk. Best effort.
+            // Walking a Dictionary or LinkedList while something else mutates
+            // it usually throws InvalidOperationException, but can surface as
+            // other exceptions (a torn node, an index out of range). This is the
+            // best-effort path after the lease could not be closed; whatever it
+            // could not reach stays as it was, and the waiters already woken
+            // stay woken.
         }
     }
 
