@@ -374,9 +374,10 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException(
-                $"Timed out after {_options.ConnectTimeout.TotalSeconds:F0}s waiting for an available " +
-                $"shared memory connection stream slot. All {ConnectionCount} connection(s) are at capacity.");
+            throw new TimeoutException(ConnectionCount == 0
+                ? $"Timed out after {_options.ConnectTimeout.TotalSeconds:F0}s connecting to the shared memory endpoint."
+                : $"Timed out after {_options.ConnectTimeout.TotalSeconds:F0}s waiting for an available " +
+                  $"shared memory connection stream slot. All {ConnectionCount} connection(s) are at capacity.");
         }
         finally
         {

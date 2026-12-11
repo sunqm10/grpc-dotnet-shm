@@ -82,6 +82,42 @@ public class ControlExchangeLockTests
         using var held = await ControlExchangeLock.AcquireAsync(lockPath, cts.Token);
     }
 
+    /// <summary>
+    /// The listener must not hold up the next client while an accepted one
+    /// is still opening its data segment. It used to wait (up to 30 s) for
+    /// each client's ClientReady before reading the next CONNECT, which made
+    /// every dial wait for the previous client's segment open: 1000
+    /// concurrent dials took ~16 s, and one stalled client blocked all others.
+    /// </summary>
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task AcceptedClientThatNeverMapsItsSegment_DoesNotBlockTheNextDial()
+    {
+        await using var endpoint = await FlowControlProfileScenarios.StartServerAsync(singleStream: false);
+
+        // A client that completes the control exchange and then stalls.
+        using (var ctl = Segment.OpenControlSegment(endpoint.Name))
+        using (await ControlExchangeLock.AcquireAsync(ControlExchangeLock.PathFor(ctl.FilePath), CancellationToken.None))
+        {
+            var connect = ControlWire.EncodeConnectRequest(0, 0, singleStreamMode: false, ControlWire.NewConnectNonce());
+            ctl.RingA.Write(new FrameHeader { Length = (uint)connect.Length, Type = FrameType.Connect }.ToBytes());
+            ctl.RingA.Write(connect);
+            var header = new byte[ShmConstants.FrameHeaderSize];
+            for (var read = 0; read < header.Length;) read += ctl.RingB.Read(header.AsSpan(read));
+            var parsed = FrameHeader.Parse(header);
+            Assert.That(parsed.Type, Is.EqualTo(FrameType.Accept));
+            var body = new byte[parsed.Length];
+            for (var read = 0; read < body.Length;) read += ctl.RingB.Read(body.AsSpan(read));
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var names = await FlowControlProfileScenarios.DialConcurrentlyAsync(endpoint.Name, clients: 1)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.That(names, Has.Count.EqualTo(1));
+        Assert.That(sw.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5)),
+            "The next dial waited for the stalled client's segment open.");
+    }
+
     [Test]
     [CancelAfter(30_000)]
     public async Task ExchangeLock_IsExclusiveUntilReleased()
