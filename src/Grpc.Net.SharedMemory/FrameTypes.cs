@@ -200,6 +200,17 @@ public static class ShmConstants
             System.Globalization.CultureInfo.InvariantCulture, out var iw) && iw > 0
             ? iw : 32 * 1024 * 1024;
 
+    /// <summary>
+    /// Largest DATA frame payload any writer may emit: the HTTP/2 24-bit
+    /// limit, the optional frame cap, and the stream flow-control window. A
+    /// frame larger than the receiver's window is a FLOW_CONTROL_ERROR
+    /// (RFC 9113 6.9.1) whatever credit the sender has, so this bounds every
+    /// single-frame and chunk size, not only the paths that track quota. With
+    /// the default 32 MiB window it equals the 24-bit limit.
+    /// </summary>
+    public static readonly int MaxDataFramePayload =
+        Math.Min(Wire.Http2FrameHeader.MaxAllowedPayloadLength, Math.Min(FairMaxFramePayload, InitialWindowSize));
+
     /// <summary>Maximum window size.</summary>
     public const int MaxWindowSize = int.MaxValue;
 

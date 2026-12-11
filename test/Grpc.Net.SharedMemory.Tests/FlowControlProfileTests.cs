@@ -111,15 +111,14 @@ public class FlowControlProfileTests
 
     /// <summary>
     /// A 65535 stream window without the matching 16 KiB frame cap, 8
-    /// concurrent 64 KiB unary calls: no call completes, in single-stream and
-    /// multiplexed mode alike. One such call alone works
-    /// (<see cref="WindowSmallerThanMessage_SingleUnary_Completes"/>).
-    /// Deployments cannot reach this (the profile fixes the window), but the
-    /// benchmark and test knobs can.
+    /// concurrent 64 KiB unary calls, in single-stream and multiplexed mode.
+    /// The writer used to size DATA frames from the ring alone, so a frame of
+    /// 65545 bytes exceeded the receiver's window: calls hung, or failed with
+    /// FLOW_CONTROL_ERROR. No DATA frame may exceed the initial window
+    /// (RFC 9113 section 6.9.1), with or without a frame cap.
     /// </summary>
     [TestCase(true)]
     [TestCase(false)]
-    [Ignore("Known defect, not yet fixed: small window without a frame cap hangs concurrent large unary calls.")]
     public void SmallWindowWithoutFrameCap_ConcurrentUnary(bool singleStream)
     {
         RunScenario("concurrent-unary",
