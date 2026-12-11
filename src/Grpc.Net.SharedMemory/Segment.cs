@@ -296,11 +296,23 @@ public sealed partial class Segment : IDisposable
             throw new IOException($"Segment '{name}' already exists at {filePath}");
         }
 
-        // Create the backing file
+        // Create the backing file. On Windows it is sparse and temporary: a
+        // plain file of 2 x 64 MiB made NTFS write zeros up to the highest
+        // page touched (the second ring's header sits past the first ring),
+        // which cost ~200 ms per connection, and the lazy writer kept writing
+        // ring pages back to disk. A sparse file reads as zeros without
+        // allocating; the temporary attribute keeps dirty pages in memory.
+        // Peers still map the same path (gRFC G3 "file-backed mapping").
         using (var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
         {
+#if WINDOWS
+            MakeSparse(fs);
+#endif
             fs.SetLength((long)totalSize);
         }
+#if WINDOWS
+        File.SetAttributes(filePath, File.GetAttributes(filePath) | FileAttributes.Temporary);
+#endif
 
         // Create memory-mapped file from the backing file
         var backingFile = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -372,8 +384,9 @@ public sealed partial class Segment : IDisposable
         InitializeRingHeader(memory.Span, (int)ringAOffset, ringCapacity);
         InitializeRingHeader(memory.Span, (int)ringBOffset, ringCapacity);
 
-        // Flush to ensure visibility to other processes
-        accessor.Flush();
+        // No flush: the peer maps the same pages, so the header is visible
+        // without one, and writing the view to disk only cost time (and made
+        // the peer's open of a freshly written file slower).
 
 #if LINUX
         // Phase 2 eventfd wake: when the env var is set, allocate a
@@ -1113,6 +1126,18 @@ public sealed partial class Segment : IDisposable
     }
 
 #if WINDOWS
+    // Best effort: a file system without sparse files just keeps the old cost.
+    private static unsafe void MakeSparse(FileStream fs)
+    {
+        uint returned;
+        DeviceIoControl(fs.SafeFileHandle, 0x000900C4 /* FSCTL_SET_SPARSE */, null, 0, null, 0, &returned, null);
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code,
+        void* inBuffer, uint inSize, void* outBuffer, uint outSize, uint* returned, void* overlapped);
+
     [LibraryImport("api-ms-win-core-synch-l1-2-0.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool WaitOnAddress(void* address, void* compareAddress, IntPtr addressSize, uint milliseconds);
@@ -1326,6 +1351,21 @@ public sealed partial class Segment : IDisposable
     }
 
     /// <summary>
+    /// Unmaps the view without writing it back to the file first.
+    /// MemoryMappedViewAccessor.Dispose flushes an open view (FlushViewOfFile
+    /// / msync), which wrote every page the rings had touched to disk, up to
+    /// both full rings (~350 ms for 2 x 64 MiB on Windows). A segment is
+    /// shared memory, not storage: peers see the same pages without any
+    /// flush, and nothing reads the file afterwards. Closing the view handle
+    /// first makes the accessor skip its flush.
+    /// </summary>
+    private void ReleaseView()
+    {
+        _accessor.SafeMemoryMappedViewHandle.Dispose();
+        _accessor.Dispose();
+    }
+
+    /// <summary>
     /// Unmaps the shared memory region without closing / cleaning up the backing file.
     /// Used by clients that need to release the mapping while the server retains ownership.
     /// </summary>
@@ -1338,7 +1378,7 @@ public sealed partial class Segment : IDisposable
         RingA.Dispose();
         RingB.Dispose();
         _memoryManager.Dispose();
-        _accessor.Dispose();
+        ReleaseView();
         _mappedFile.Dispose();
         _disposeCts.Dispose();
         // Intentionally do NOT delete the backing file
@@ -1376,7 +1416,7 @@ public sealed partial class Segment : IDisposable
 #endif
 
         _memoryManager.Dispose();
-        _accessor.Dispose();
+        ReleaseView();
         _mappedFile.Dispose();
 
         // Server cleans up the backing file
