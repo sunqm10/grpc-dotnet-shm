@@ -633,6 +633,9 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         if (_streams.TryRemove(streamId, out var removed))
         {
             ReleaseStreamSlot(removed);
+            // Frames still parked for this stream are now written or dropped
+            // without quota (TryDrainDeferredLocked); let the writer do it.
+            _frameWriter?.NotifyDeferredMayProceed();
             StreamRemoved?.Invoke(streamId);
         }
     }
@@ -1082,6 +1085,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             {
                 Interlocked.Decrement(ref _serverStreamCount);
                 orphaned.Dispose();
+                _frameWriter?.NotifyDeferredMayProceed();
             }
             RejectStream(streamId, "server overloaded");
         }
@@ -1314,6 +1318,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             {
                 _connSendQuotaWake.Set();
                 WakeAllStreamsForConnQuotaChange();
+                _frameWriter?.NotifyDeferredMayProceed();
                 return;
             }
             current = Volatile.Read(ref _connSendQuota);
@@ -1387,6 +1392,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                     if (desired <= ConnQuotaFastPathThreshold)
                     {
                         WakeAllStreamsForConnQuotaChange();
+                        _frameWriter?.NotifyDeferredMayProceed();
                     }
                     return;
                 }

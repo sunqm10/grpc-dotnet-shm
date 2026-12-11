@@ -229,6 +229,17 @@ internal sealed class ShmFrameWriter : IDisposable
     private static long s_phase3Waits;
     internal static long GetPhase3Waits() => Volatile.Read(ref s_phase3Waits);
 
+    // Bumped by every event that can let a parked (_deferred) frame proceed:
+    // a WINDOW_UPDATE, a quota refund, a cancelled caller, a removed stream.
+    // The WriterLoop records it before each deferred drain pass and only
+    // retries the drain when it has changed; otherwise it blocks. Without
+    // it the loop treated "something is parked" as work and spun at 100%
+    // CPU for as long as a frame waited for the peer's window.
+    private int _deferredWakeEpoch;
+    // Deferred drain passes run by the WriterLoop (test observability).
+    private long _deferredDrainPasses;
+    internal long DeferredDrainPasses => Volatile.Read(ref _deferredDrainPasses);
+
     /// <summary>
     /// Opens an inline "wake-coalescing" batch. While this batch is open
     /// any inline writes will fill the ring without firing an OS-level
@@ -662,6 +673,8 @@ internal sealed class ShmFrameWriter : IDisposable
         catch (OperationCanceledException)
         {
             Volatile.Write(ref token.CancelFlag.Value, true);
+            // The frame may be parked waiting for quota; let the writer drop it.
+            NotifyDeferredMayProceed();
 #pragma warning disable CA2016
             try { token.Signal.Wait(); }
             catch (ObjectDisposedException) { /* writer already done */ }
@@ -681,6 +694,7 @@ internal sealed class ShmFrameWriter : IDisposable
         {
             while (!_ct.IsCancellationRequested && !_completed)
             {
+                var deferredEpochSeen = 0;
                 // ===== Round-15 ARM64 ring-corruption fix =====================
                 // Single-writer lease: WriterLoop and inline writers ALL CAS
                 // _inlineWriterActive 0->1 before touching the ring. The old
@@ -767,8 +781,13 @@ internal sealed class ShmFrameWriter : IDisposable
                     }
 
                     // Phase 1.5: deferred-entry drain (FC quota became available).
+                    // Read the wake epoch BEFORE looking at the parked frames:
+                    // an event that lands after this read changes the epoch,
+                    // and Phase 3 then retries instead of blocking.
+                    deferredEpochSeen = Volatile.Read(ref _deferredWakeEpoch);
                     if (_deferredCount > 0)
                     {
+                        _deferredDrainPasses++;
                         if (FlushDeferred())
                             continue;
                     }
@@ -843,10 +862,16 @@ internal sealed class ShmFrameWriter : IDisposable
                 _readySignal.Reset();
 
                 // Lost-wake guards: re-check ALL work sources after Reset.
+                // Parked frames count as work only if something that could
+                // release them happened since the last drain pass (see
+                // _deferredWakeEpoch); otherwise wait for that event.
+                // The fence pairs with NotifyDeferredMayProceed: either it
+                // sees _waiting == 1 and sets the signal, or we see its epoch.
+                Interlocked.MemoryBarrier();
                 if (_inlineAction != null
                     || !_queue.IsEmpty
                     || !_controlQueue.IsEmpty
-                    || (_deferredCount > 0))
+                    || (_deferredCount > 0 && Volatile.Read(ref _deferredWakeEpoch) != deferredEpochSeen))
                 {
                     Volatile.Write(ref _waiting, 0);
                     continue;
@@ -1812,8 +1837,28 @@ internal sealed class ShmFrameWriter : IDisposable
         // NotifyQuotaUpdated is only called from the codec reader hot
         // path when an inbound WINDOW_UPDATE actually grants per-stream
         // credit, so the rate is per WU RT, not per byte.
+        Interlocked.Increment(ref _deferredWakeEpoch);
         try { _readySignal.Set(); _kernelReadySignal.Set(); }
         catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>
+    /// Tells the writer that a parked frame may be able to proceed: quota was
+    /// refunded, its caller cancelled, or its stream was removed. Cheap when
+    /// nothing is parked; wakes the writer only if it is blocked with parked
+    /// frames.
+    /// </summary>
+    internal void NotifyDeferredMayProceed()
+    {
+        if (_disposed != 0) return;
+        // Full fence: pairs with the barrier before the WriterLoop's Phase 3
+        // guard, so a writer that missed this epoch is seen as waiting here.
+        Interlocked.Increment(ref _deferredWakeEpoch);
+        if (Volatile.Read(ref _waiting) != 0 && Volatile.Read(ref _deferredCount) > 0)
+        {
+            try { _readySignal.Set(); _kernelReadySignal.Set(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     /// <summary>
