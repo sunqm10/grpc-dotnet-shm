@@ -6,11 +6,17 @@ Results and their report: [`results/README.md`](results/README.md); the
 Windows data there is a **preview** measured at `f8db88f2`, to be re-measured
 on the final commit together with Linux.
 
+**Close-out (after review):** zero-length messages fixed; the ring's
+pre-wait spin is off by default (`SHM_FUTEX_SPIN_ITERATIONS` unset = 0 on
+Linux); the `nospin` preset became `spin` (the old adaptive spin, for
+comparison). The branch HEADs after this are the commits for the final
+Windows + Linux measurement; no code changes after them.
+
 ## Branches (no PR opened)
 
 | Branch | HEAD | Base | Contents |
 |---|---|---|---|
-| `fix/shm-flow-control` | `7bd18ad5` | `08954dc1` (PR #22 head) | `src/` and `test/` only: transport fixes and tests |
+| `fix/shm-flow-control` | `610b4d10` | `08954dc1` (PR #22 head) | `src/` and `test/` only: transport fixes and tests |
 | `bench/grfc-g3` | see `git log` | `08954dc1` | the same transport commits plus benchmark tools, results, docs |
 
 `src/` and `test/` are byte-identical between the two branches (checked after
@@ -33,10 +39,12 @@ Round-3 transport commits (bench / fix):
 | D6 (segment cost) | `b30f44bd` | `275b4043` |
 | D6 (concurrent accept) | `df6dc14c` | `772ad102` |
 | D6 (in-process lock hand-off) | `aca4d9f6` | `7bd18ad5` |
+| Zero-length messages (close-out) | `201d763f` | `0af190cc` |
+| No spin by default (close-out) | `d0fcc9cf` | `610b4d10` |
 
 Harness: `5fa27995` (H1, H2), plus the docs commit.
 
-Tests: **Windows 638 passed, 0 failed, 0 skipped; Linux (WSL2 build) 438
+Tests: **Windows 660 passed, 0 failed, 0 skipped; Linux (WSL2 build) 460
 passed, 0 failed.** Every defect has a test that fails on the code before its
 fix (shown below); the `[Ignore]`d tests from round 2 are all enabled.
 
@@ -170,10 +178,12 @@ hop per wake. Design for the next round:
   handles roughly -40 % (thread handles, per-thread events).
 
 **D7 — spin. Fixed / switch added.**
-(a) `SHM_FUTEX_SPIN_ITERATIONS`: unset = adaptive 2,000-10,000 (unchanged
-default); `0` = no spin; `N` = fixed N iterations, capped at 10,000. It tunes
-the ring's pre-wait spin, which by default runs only with the Linux futex
-wait. Recommendation and data: see [D7 data](#d7-data-linux) below.
+(a) `SHM_FUTEX_SPIN_ITERATIONS`: unset or `0` = no spin (**the default
+since the close-out**; it was adaptive 2,000-10,000 before); `adaptive` = the
+old adaptive spin; `N` = fixed N iterations, capped at 10,000. It tunes the
+ring's pre-wait spin, which only the Linux futex wait uses (on Windows only
+with `SHM_WIN_ALLOW_SPIN=1`, where unset keeps that switch's adaptive spin).
+Data: see [D7 data](#d7-data-linux) below. Tests: `RingSpinPolicyTests`.
 (b) The writer no longer busy-waits while frames are parked for credit: a
 wake epoch is bumped by window updates, refunds, cancellation and stream
 removal, and the loop blocks unless it changed. `WriterParkedFrameTests`:
@@ -196,16 +206,20 @@ which was the only reproducible trigger tried.
 - **Windows-built binaries do not run on Linux** (not a defect, a build
   rule): the library compiles `#if WINDOWS` / `#if LINUX` from the build OS.
   Build on the OS you measure.
-- **Open, reported, not fixed: zero-length messages are dropped.** An empty
-  message (0 bytes, e.g. `google.protobuf.Empty`) as a unary response fails
-  with `Internal: Failed to deserialize response message`, in both modes.
-  Repro: `dotnet exec Grpc.Net.SharedMemory.Tests.dll --shm-scenario
-  concurrent-unary --concurrency 1 --payload 0 --seconds 1 --min-calls 1`.
-  Cause on the client: the response readers in `ShmControlHandler` treat a
-  0-length payload as "no message" (`if (result.Payload.Length == 0 &&
-  !result.EndOfStream) continue;`, and the stream reader's `eos && mem.Length
-  == 0`). Does not affect the benchmark (no empty messages); likely affects
-  real services. Server request path not checked yet.
+- **Zero-length messages were dropped. Fixed in the close-out**
+  (`201d763f`). A 0-byte message (`google.protobuf.Empty`,
+  `Int32Value { Value = 0 }`) as a response failed a unary call with
+  `Internal: Failed to deserialize response message` and vanished from
+  streams (a duplex call waited until its deadline), in both modes. The
+  client's response readers took an empty payload to mean "no message";
+  they now track whether a frame completed a message (gRFC: "A zero-length
+  message is not an end-of-stream indication"). A zero-length message that
+  also carries END_STREAM is delivered first and the end reported on the
+  next read. The server's request path was already correct.
+  `ZeroLengthMessageTests` (14: unary empty request/response and zero length
+  in either direction, duplex with interleaved empty messages, server
+  streaming of only empty responses, client streaming of only empty
+  requests; single-stream and multiplexed): 10 failed before, all pass.
 
 ## H1-H5
 
@@ -215,7 +229,7 @@ which was the only reproducible trigger tried.
 | Preset | Environment | Cells | In SHM/H2-1 profile |
 |---|---|---|---|
 | `default` | none | full matrix | yes |
-| `nospin` | `SHM_FUTEX_SPIN_ITERATIONS=0` | c1/c10/c100, 1 B-64 KiB | yes |
+| `spin` | `SHM_FUTEX_SPIN_ITERATIONS=adaptive` (the old adaptive spin, for comparison) | c1/c10/c100, 1 B-64 KiB | yes |
 | `eventfd` | `SHM_EVENTFD_WAKE=1` (Linux only; refused elsewhere) | full matrix | yes |
 | `frame16k` | `SHM_FAIR_MAX_FRAME=16384` | payloads >= 16 KiB, c1/c10, both models | **no** |
 
@@ -275,7 +289,7 @@ to v3:
 
 | Name | Where | Meaning |
 |---|---|---|
-| `SHM_FUTEX_SPIN_ITERATIONS` | library | ring pre-wait spin: unset adaptive, 0 off, N fixed (D7) |
+| `SHM_FUTEX_SPIN_ITERATIONS` | library | ring pre-wait spin: unset/0 off (default), `adaptive`, N fixed (D7) |
 | `--shm-profile <name>` | `run_g3_matrix.sh`, ringbench, `run_official_harness.py` | SHM preset from `shm_profiles.json` (H1) |
 | `--smoke` | `run_g3_matrix.sh` | short check of the same path (H3) |
 | `connect` | results files | concurrent connect timings per cell (H2) |
@@ -323,16 +337,17 @@ What it shows:
   1 B 1.3-2.5 ms with spin vs 0.7-0.8 ms without; it burns the cores the peers
   need.
 
-**Recommendation: default 0 (no spin)**, keeping
-`SHM_FUTEX_SPIN_ITERATIONS=N` as an opt-in for latency-critical deployments
-with spare cores. Reasons: it is the configuration that never degrades under
+**Decision: default 0 (no spin)** (adopted in the close-out), keeping
+`SHM_FUTEX_SPIN_ITERATIONS=adaptive` or `N` as an opt-in for
+latency-critical deployments with spare cores. Reasons: it is the configuration that never degrades under
 load (c100 2-3x better here), it costs a third of the idle-ish CPU, it
 matches Windows (no spin by default), the Go prototype's `shmSpinDefault = 0`
 and the "no lock-spinning" request, and it makes futex and eventfd identical.
 The latency it gives up at low concurrency is a wake-latency question that
 must be measured on bare-metal Linux, where wakes are an order of magnitude
-cheaper than on WSL2; the `nospin` preset measures exactly that in the final
-run. The default is **not changed** in this round.
+cheaper than on WSL2; the `spin` preset measures exactly that in the final
+run, against the no-spin default. (In the table above, which predates the
+change, "default" is the adaptive spin and "nospin" today's default.)
 
 ## Smoke (H3)
 
@@ -364,8 +379,8 @@ Windows and Linux, on the final commit, from a clean tree, building on each
 OS:
 
 ```bash
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path>                          # default, full matrix
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile nospin
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path>                          # default (no spin), full matrix
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile spin       # adaptive spin, for comparison
 bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile eventfd    # Linux only
 bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile frame16k   # outside the profile
 ```
@@ -373,10 +388,10 @@ bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile frame16k   # o
 ## Verification
 
 ```bash
-dotnet test test/Grpc.Net.SharedMemory.Tests -c Release          # Windows 638 passed; Linux 438 passed
+dotnet test test/Grpc.Net.SharedMemory.Tests -c Release          # Windows 660 passed; Linux 460 passed
 git diff fix/shm-flow-control bench/grfc-g3 -- src test           # empty
 bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile default --smoke
 python -I benchmark-shm/check_consistency.py <default.json> <equal.json>
 dotnet exec test/Grpc.Net.SharedMemory.Tests/bin/Release/net10.0/Grpc.Net.SharedMemory.Tests.dll \
-  --shm-scenario concurrent-unary --concurrency 1 --payload 0 --seconds 1 --min-calls 1   # open defect: fails
+  --shm-scenario concurrent-unary --concurrency 1 --payload 0 --seconds 1 --min-calls 1   # zero-length: OK since the close-out
 ```

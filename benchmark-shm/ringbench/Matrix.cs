@@ -867,9 +867,9 @@ static class MatrixRunner
             return "off (eventfd wake path never spins)";
         return ShmConstants.RingSpinIterationsOverride switch
         {
-            0 => "off (SHM_FUTEX_SPIN_ITERATIONS=0)",
-            > 0 and var n => $"ON: fixed {n} iterations before blocking (SHM_FUTEX_SPIN_ITERATIONS)",
-            _ => "ON: futex path spins 2000-10000 iterations (adaptive) before blocking; SHM_FUTEX_SPIN_ITERATIONS=0 turns it off",
+            0 => "off (Linux default; SHM_FUTEX_SPIN_ITERATIONS unset or 0)",
+            > 0 and var n => $"ON: fixed {n} iterations before blocking (SHM_FUTEX_SPIN_ITERATIONS={n})",
+            _ => "ON: futex path spins 2000-10000 iterations (adaptive) before blocking (SHM_FUTEX_SPIN_ITERATIONS=adaptive)",
         };
     }
 

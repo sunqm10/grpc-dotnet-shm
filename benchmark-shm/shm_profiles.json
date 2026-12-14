@@ -3,12 +3,12 @@
   "default": {
     "env": {},
     "in_shm_h2_profile": true,
-    "description": "Library defaults, the gRFC SHM/H2-1 profile. The full matrix."
+    "description": "Library defaults (no spin on either OS), the gRFC SHM/H2-1 profile. The full matrix."
   },
-  "nospin": {
-    "env": { "SHM_FUTEX_SPIN_ITERATIONS": "0" },
+  "spin": {
+    "env": { "SHM_FUTEX_SPIN_ITERATIONS": "adaptive" },
     "in_shm_h2_profile": true,
-    "description": "The ring's pre-wait spin off. It only runs with the Linux futex wait; on Windows (no spin by default) this preset measures the same code as default.",
+    "description": "For comparison only: the ring's adaptive pre-wait spin (2000-10000 iterations), the Linux default before it became no spin. It only runs with the Linux futex wait; on Windows this preset measures the same code as default.",
     "concurrency": [1, 10, 100],
     "payloads": [1, 1024, 16384, 65536]
   },

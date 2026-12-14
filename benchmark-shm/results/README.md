@@ -212,10 +212,11 @@ transport.
   busy-waited while frames were parked for flow-control credit; fixed in round
   3 (D7). The full list of spin and polling sources is in
   `src/Grpc.Net.SharedMemory/ENVIRONMENT_VARIABLES.md`.
-- **Linux spins by default:** the futex path spins 2,000-10,000 iterations before
-  blocking. From round 3 `SHM_FUTEX_SPIN_ITERATIONS=0` turns it off, and
-  `run_g3_matrix.sh --shm-profile nospin` / `eventfd` measure the no-spin and
-  eventfd configurations as recorded presets.
+- **Linux spun by default at `f8db88f2`:** the futex path spun 2,000-10,000
+  iterations before blocking. From the round-3 close-out it does not
+  (`SHM_FUTEX_SPIN_ITERATIONS` unset = 0); `--shm-profile spin` measures the
+  old adaptive spin (`SHM_FUTEX_SPIN_ITERATIONS=adaptive`) and
+  `--shm-profile eventfd` the eventfd wake, as recorded presets.
 
 ## Scaling costs measured along the way
 
@@ -352,7 +353,7 @@ Kept in place, not to be quoted as current results:
 The same command on Windows (Git Bash) and Linux, from a clean tree:
 
 ```bash
-bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>] [--shm-profile default|nospin|eventfd|frame16k]
+bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>] [--shm-profile default|spin|eventfd|frame16k]
 ```
 
 **Build on the OS you measure.** The library compiles platform code with

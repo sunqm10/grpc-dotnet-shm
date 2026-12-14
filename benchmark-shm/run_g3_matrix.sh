@@ -9,7 +9,7 @@
 #   bash benchmark-shm/run_g3_matrix.sh [--dotnet PATH] [--os-label NAME] [--shm-profile NAME]
 #
 # --shm-profile picks an SHM preset from benchmark-shm/shm_profiles.json
-# (default, nospin, eventfd, frame16k): the script sets exactly that preset's
+# (default, spin, eventfd, frame16k): the script sets exactly that preset's
 # SHM_* variables, measures the cells it lists, and writes to
 #   out/g3/<os>/profile-<name>/...   (default keeps out/g3/<os>/...)
 # Every results file records the preset as shm_profile. Any SHM_* variable
