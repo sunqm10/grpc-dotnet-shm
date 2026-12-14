@@ -1626,6 +1626,7 @@ internal sealed class ShmControlResponseContent : HttpContent,
     private readonly ShmGrpcStream _stream;
     private HttpHeaders? _trailingHeaders;
     private InboundFrame _currentFrame;
+    private bool _pendingEndOfStream;
 
     // ===== Multi-frame chain =====
     //
@@ -1890,6 +1891,14 @@ internal sealed class ShmControlResponseContent : HttpContent,
             }
         }
 
+        // A zero-length message that ended the stream was delivered by the
+        // previous call; this call reports the end.
+        if (_pendingEndOfStream)
+        {
+            _pendingEndOfStream = false;
+            return new ValueTask<(ReadOnlySequence<byte>, bool)>((ReadOnlySequence<byte>.Empty, true));
+        }
+
         // Fast path: try sync read.
         while (_stream.TryReceiveFrame(out var frame))
         {
@@ -1902,9 +1911,9 @@ internal sealed class ShmControlResponseContent : HttpContent,
                 return PrefetchMultiFrameAndBuildAsync(frame, lpmBodyLen, cancellationToken);
             }
             var result = ProcessReceivedFrame(frame);
-            if (result.Payload.Length == 0 && !result.EndOfStream)
-                continue;
-            return new ValueTask<(ReadOnlySequence<byte>, bool)>(result);
+            if (!result.HasMessage && !result.EndOfStream)
+                continue; // a chunk of a message still being assembled
+            return new ValueTask<(ReadOnlySequence<byte>, bool)>(Deliver(result));
         }
 
         return ReadNextMessageSlowAsync(cancellationToken);
@@ -2031,7 +2040,13 @@ internal sealed class ShmControlResponseContent : HttpContent,
         return (ros, false);
     }
 
-    private (ReadOnlySequence<byte> Payload, bool EndOfStream) ProcessReceivedFrame(InboundFrame frame)
+    /// <summary>
+    /// Consumes one inbound frame. <c>HasMessage</c> is true when the frame
+    /// completed a message, which may be zero-length (gRFC G3: "A
+    /// zero-length message is not an end-of-stream indication"); an empty
+    /// <c>Payload</c> alone does not mean "no message".
+    /// </summary>
+    private (ReadOnlySequence<byte> Payload, bool EndOfStream, bool HasMessage) ProcessReceivedFrame(InboundFrame frame)
     {
         switch (frame.Type)
         {
@@ -2110,7 +2125,7 @@ internal sealed class ShmControlResponseContent : HttpContent,
                         _assembledPos += frame.Length;
                         frame.ReturnToPool();
                     }
-                    return (ReadOnlySequence<byte>.Empty, false);
+                    return (ReadOnlySequence<byte>.Empty, false, false);
                 }
 
                 // Final frame or single-frame message.
@@ -2134,7 +2149,7 @@ internal sealed class ShmControlResponseContent : HttpContent,
                     var seq = new ReadOnlySequence<byte>(
                         startSegment: head, startIndex: 5,
                         endSegment: tail, endIndex: tail.Memory.Length);
-                    return (seq, eosChain);
+                    return (seq, eosChain, true);
                 }
                 else if (_assembledPos > 0)
                 {
@@ -2166,9 +2181,9 @@ internal sealed class ShmControlResponseContent : HttpContent,
                         var bodyLen = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(
                             _assembled.AsSpan(1, 4));
                         var decompressed = decompressor.Decompress(_assembled.AsSpan(bodyStart, bodyLen));
-                        return (new ReadOnlySequence<byte>(decompressed), eos);
+                        return (new ReadOnlySequence<byte>(decompressed), eos, true);
                     }
-                    return (new ReadOnlySequence<byte>(_assembled.AsMemory(bodyStart, _assembledPos - bodyStart)), eos);
+                    return (new ReadOnlySequence<byte>(_assembled.AsMemory(bodyStart, _assembledPos - bodyStart)), eos, true);
                 }
                 else
                 {
@@ -2202,29 +2217,47 @@ internal sealed class ShmControlResponseContent : HttpContent,
                         var bodyLen2 = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(
                             frame.Memory.Span.Slice(1, 4));
                         var decompressed = decompressor.Decompress(frame.Memory.Span.Slice(5, bodyLen2));
-                        return (new ReadOnlySequence<byte>(decompressed), eos2);
+                        return (new ReadOnlySequence<byte>(decompressed), eos2, true);
                     }
                     var mem = frame.Memory.Slice(5);
-                    return (new ReadOnlySequence<byte>(mem), eos2);
+                    return (new ReadOnlySequence<byte>(mem), eos2, true);
                 }
 
             case FrameType.HalfClose:
                 frame.ReturnToPool();
                 _stream.MarkHalfCloseReceived();
                 ApplyTrailers();
-                return (ReadOnlySequence<byte>.Empty, true);
+                return (ReadOnlySequence<byte>.Empty, true, false);
 
             case FrameType.Trailers:
                 _stream.SetTrailers(frame);
                 frame.ReturnToPool();
                 _stream.MarkHalfCloseReceived();
                 ApplyTrailers();
-                return (ReadOnlySequence<byte>.Empty, true);
+                return (ReadOnlySequence<byte>.Empty, true, false);
 
             default:
                 frame.ReturnToPool();
-                return (ReadOnlySequence<byte>.Empty, true);
+                return (ReadOnlySequence<byte>.Empty, true, false);
         }
+    }
+
+    /// <summary>
+    /// Maps a consumed frame onto the <see cref="Grpc.Net.Client.IDirectMessageReader"/>
+    /// contract, where an empty payload with end-of-stream means "no
+    /// message". A zero-length message that also ends the stream is
+    /// therefore delivered as (empty, false) and the end of the stream on
+    /// the next call.
+    /// </summary>
+    private (ReadOnlySequence<byte> Payload, bool EndOfStream) Deliver(
+        (ReadOnlySequence<byte> Payload, bool EndOfStream, bool HasMessage) result)
+    {
+        if (result.HasMessage && result.EndOfStream && result.Payload.Length == 0)
+        {
+            _pendingEndOfStream = true;
+            return (result.Payload, false);
+        }
+        return (result.Payload, result.EndOfStream);
     }
 
     private async ValueTask<(ReadOnlySequence<byte> Payload, bool EndOfStream)> ReadNextMessageSlowAsync(
@@ -2267,9 +2300,9 @@ internal sealed class ShmControlResponseContent : HttpContent,
                             .ConfigureAwait(false);
                     }
                     var result = ProcessReceivedFrame(frame);
-                    if (result.Payload.Length == 0 && !result.EndOfStream)
-                        continue;
-                    return result;
+                    if (!result.HasMessage && !result.EndOfStream)
+                        continue; // a chunk of a message still being assembled
+                    return Deliver(result);
                 }
             }
         }
@@ -2561,7 +2594,9 @@ internal sealed class ShmGrpcResponseStream : Stream
 
         if (eos)
         {
-            if (mem.Length == 0)
+            // An empty payload ends the stream only if no message came with
+            // it: a zero-length message frame can carry END_STREAM too.
+            if (mem.Length == 0 && frame.Type != FrameType.Message)
             {
                 _previousFrame = default;
                 _completed = true;
