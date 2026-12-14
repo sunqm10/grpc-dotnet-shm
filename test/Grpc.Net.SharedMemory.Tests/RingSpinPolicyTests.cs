@@ -23,29 +23,49 @@ namespace Grpc.Net.SharedMemory.Tests;
 
 /// <summary>
 /// SHM_FUTEX_SPIN_ITERATIONS: the ring's pre-wait spin (the Linux futex
-/// wait's adaptive spin) can be turned off or fixed.
+/// wait). Off by default on Linux; <c>adaptive</c> restores the old adaptive
+/// spin, N fixes it.
 /// </summary>
 [TestFixture]
 public class RingSpinPolicyTests
 {
     private const int Capacity = 4096;
 
-    [TestCase(null, -1)]
-    [TestCase("", -1)]
-    [TestCase("abc", -1)]
-    [TestCase("-5", -1)]
+    [TestCase(null, 0)]
+    [TestCase("", 0)]
+    [TestCase("abc", 0)]
+    [TestCase("-5", 0)]
     [TestCase("0", 0)]
     [TestCase("500", 500)]
     [TestCase("999999", ShmConstants.SpinIterationsMax)]
-    public void Parse(string? value, int expected)
+    [TestCase("adaptive", ShmConstants.RingSpinAdaptive)]
+    [TestCase(" Adaptive ", ShmConstants.RingSpinAdaptive)]
+    public void Parse_Linux(string? value, int expected)
     {
-        Assert.That(ShmConstants.ParseRingSpinOverride(value), Is.EqualTo(expected));
+        Assert.That(ShmConstants.ParseRingSpinOverride(value, isWindows: false), Is.EqualTo(expected));
+    }
+
+    [TestCase(null, ShmConstants.RingSpinAdaptive)]
+    [TestCase("0", 0)]
+    [TestCase("adaptive", ShmConstants.RingSpinAdaptive)]
+    public void Parse_Windows_UnsetKeepsTheLegacyAllowSpinSwitchMeaningful(string? value, int expected)
+    {
+        // On Windows only SHM_WIN_ALLOW_SPIN=1 makes a ring spin at all; unset
+        // keeps that switch's adaptive spin.
+        Assert.That(ShmConstants.ParseRingSpinOverride(value, isWindows: true), Is.EqualTo(expected));
     }
 
     [Test]
-    public void Unset_SpinningSync_KeepsAdaptiveSpin()
+    public void Default_OnLinux_IsNoSpin()
     {
-        using var ring = NewRing(new SpinningSync(), spinOverride: -1);
+        using var ring = NewRing(new SpinningSync(), ShmConstants.ParseRingSpinOverride(null, isWindows: false));
+        Assert.That(ring.SpinPolicyForTest.Skip, Is.True, "A futex wait must not spin unless asked to.");
+    }
+
+    [Test]
+    public void Adaptive_SpinningSync_SpinsAdaptively()
+    {
+        using var ring = NewRing(new SpinningSync(), spinOverride: ShmConstants.RingSpinAdaptive);
         var p = ring.SpinPolicyForTest;
         Assert.That(p.Skip, Is.False);
         Assert.That(p.Adaptive, Is.True);
@@ -87,12 +107,14 @@ public class RingSpinPolicyTests
         Assert.That(ring.SpinPolicyForTest.Skip, Is.True);
     }
 
-    [Test]
-    public void EnvironmentVariable_IsRead()
+    [TestCase("0", "ringSpin=0")]
+    [TestCase("adaptive", "ringSpin=-1")]
+    [TestCase("250", "ringSpin=250")]
+    public void EnvironmentVariable_IsRead(string value, string expected)
     {
         var output = FlowControlProfileTests.RunScenario("profile",
-            env: new() { ["SHM_FUTEX_SPIN_ITERATIONS"] = "0" });
-        StringAssert.Contains("ringSpin=0", output);
+            env: new() { ["SHM_FUTEX_SPIN_ITERATIONS"] = value });
+        StringAssert.Contains(expected, output);
     }
 
     private static ShmRing NewRing(IRingSync sync, int spinOverride)

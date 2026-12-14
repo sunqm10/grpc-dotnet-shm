@@ -41,7 +41,7 @@ These are read-once-at-load knobs that override otherwise-baked-in defaults. Set
 |---|---|---|
 | `SHM_INITIAL_WINDOW` | `33554432` (32 MiB) | **Test and benchmark knob, not a deployment setting** (see below). Initial per-stream HTTP/2 window (= per-stream `InFlow` limit and `WindowUpdateBatchThreshold` denominator). Capped to `int.MaxValue`. Both peers read it from their own environment, nothing is negotiated, so they must agree. |
 | `SHM_WRITER_SPIN_ITERATIONS` | `0` (no spin; capped at `SpinIterationsMax=10000`) | Spin budget for the WriterLoop before falling through to a kernel wait. Positive values trade CPU for tighter ping-pong latency under low-contention bench workloads. Unrelated to the ring's adaptive wait spin (`SHM_FUTEX_SPIN_ITERATIONS`). |
-| `SHM_FUTEX_SPIN_ITERATIONS` | unset (= adaptive, 2,000-10,000) | The ring's pre-wait spin: before a ring reader or writer blocks for data or space it polls the ring indices. Only wait primitives that do not opt out spin, which by default is the **Linux futex** wait (eventfd and Windows events never spin; `SHM_WIN_ALLOW_SPIN=1` re-enables it on Windows). Unset: adaptive between `SpinIterationsMin=2000` and `SpinIterationsMax=10000`, starting at 3,000. `0`: no spin, block straight away. `N > 0`: a fixed spin of `N` iterations (capped at 10,000), no adaptation. Invalid or negative values mean unset. |
+| `SHM_FUTEX_SPIN_ITERATIONS` | unset (= `0`, no spin, on Linux) | The ring's pre-wait spin: before a ring reader or writer blocks for data or space it can poll the ring indices. Only wait primitives that do not opt out spin at all, which is the **Linux futex** wait (eventfd and Windows events never spin; `SHM_WIN_ALLOW_SPIN=1` re-enables it on Windows, where unset keeps that switch's adaptive spin). `0` or unset: no spin, block straight away. `adaptive`: the previous Linux default, adaptive between `SpinIterationsMin=2000` and `SpinIterationsMax=10000`, starting at 3,000. `N > 0`: a fixed spin of `N` iterations (capped at 10,000), no adaptation. Invalid or negative values mean unset. No spin is the default because the adaptive spin cost 2-3x the machine CPU at low concurrency and made latency 2-3x worse once cores were oversubscribed (measured on WSL2, round 3); it also matches Windows and the Go prototype. |
 | `SHM_RECEIVE_STRIPER` | unset (= enabled) | **Opt-OUT** knob. Set to `0` to disable the per-connection `ReceiveStriper` stripe-thread dispatch (fan-out across N work threads). Default-on because the striper is the only way to keep ~1000+ concurrent streams unblocked when one stream's user code stalls. Disable for single-stream micro-benchmarks where the striper hop is measurable. |
 | `SHM_LPM_ASSERT_LOG` | unset | Path of a file to append `[SHM_LPM_ASSERT] ...` diagnostic lines to. When unset, the assertions still throw + log to stderr; setting a path adds file-based persistence for postmortem analysis. Used to catch the rare "declared=0, payload all-zero" framer corruption signature. |
 | `SHM_DIAG_STRIPER=1` | Enables `ReceiveStriper.GetDiagCounters()` per-stripe enqueue + dispatch counters. Used to verify even fan-out across stripes when investigating tail-latency outliers. |
@@ -89,10 +89,9 @@ With no environment variables set, the transport runs:
 - **No spin wait** on Windows: the ring's adaptive wait spin is off
   unless `SHM_WIN_ALLOW_SPIN=1`, and the WriterLoop spin is 0.
 - **Futex-based** wake on Linux (eventfd path is opt-in via
-  `SHM_EVENTFD_WAKE`). The futex path **does** spin before blocking: the
-  ring's adaptive wait spins 2,000-10,000 iterations
-  (`SpinIterationsDefault` = 3,000 to start); `SHM_FUTEX_SPIN_ITERATIONS=0`
-  turns it off. The eventfd path does not spin.
+  `SHM_EVENTFD_WAKE`). **No spin** before blocking on either path;
+  `SHM_FUTEX_SPIN_ITERATIONS=adaptive` (or `N`) opts the futex path into
+  the ring's pre-wait spin.
 - **Per-stream HTTP/2 flow control active** with a 32 MiB initial
   window (`InFlow` / `TrInFlow` + WU emission at limit/4). Connection-
   level FC remains elided — the ring's `WaitForSpace` provides
@@ -109,7 +108,7 @@ Every place the transport spends CPU instead of blocking, with its switch.
 
 | Where | When it runs | Amount | Switch |
 |---|---|---|---|
-| `ShmRing.WaitForDataAfter` / `WaitForSpace` pre-wait spin | Every ring wait on a primitive that does not opt out: Linux futex by default; Windows only with `SHM_WIN_ALLOW_SPIN=1`; never with eventfd | Adaptive 2,000-10,000 `Thread.SpinWait(1)` | `SHM_FUTEX_SPIN_ITERATIONS` (0 = off, N = fixed); `SHM_EVENTFD_WAKE=1` also removes it |
+| `ShmRing.WaitForDataAfter` / `WaitForSpace` pre-wait spin | Off by default. Linux futex only with `SHM_FUTEX_SPIN_ITERATIONS=adaptive` or `N`; Windows only with `SHM_WIN_ALLOW_SPIN=1`; never with eventfd | Adaptive 2,000-10,000 or fixed `N` `Thread.SpinWait(1)` | `SHM_FUTEX_SPIN_ITERATIONS` (unset/0 = off, `adaptive`, N = fixed) |
 | `ShmFrameWriter` WriterLoop Phase 2 | Writer idle, before blocking | 0 by default | `SHM_WRITER_SPIN_ITERATIONS` |
 | `ShmFrameWriter` WriterLoop Phase 2.5 | Writer idle, before blocking, single-stream connections only | One `Thread.Yield()` | none |
 | `ManualResetEventSlim` waits (writer ready signal, per-stream send-quota wake) | Writer idle; a sender out of flow-control window | .NET default `SpinCount` (35) | none |

@@ -201,8 +201,9 @@ public sealed class ShmRing : IDisposable
 
     /// <summary>
     /// Pre-wait spin for <paramref name="sync"/> under the
-    /// <c>SHM_FUTEX_SPIN_ITERATIONS</c> override (-1 = adaptive default,
-    /// 0 = no spin, N = fixed N iterations).
+    /// <c>SHM_FUTEX_SPIN_ITERATIONS</c> setting
+    /// (<see cref="ShmConstants.RingSpinIterationsOverride"/>): -1 = adaptive,
+    /// 0 = no spin (the Linux default), N = fixed N iterations.
     /// </summary>
     internal void ApplySpinPolicy(IRingSync? sync, int spinOverride)
     {

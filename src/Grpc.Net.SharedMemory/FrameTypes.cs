@@ -247,28 +247,46 @@ public static class ShmConstants
 
     /// <summary>
     /// Ring pre-wait spin (env <c>SHM_FUTEX_SPIN_ITERATIONS</c>). Before a
-    /// ring reader or writer blocks for data or space it polls the ring
-    /// indices; this runs for every wait primitive that does not opt out
-    /// (<see cref="Synchronization.IRingSync.SkipSpinWait"/>), which by
-    /// default is the Linux futex wait only (eventfd and Windows events
-    /// skip it; <c>SHM_WIN_ALLOW_SPIN=1</c> re-enables it on Windows).
+    /// ring reader or writer blocks for data or space it can poll the ring
+    /// indices; only wait primitives that do not opt out
+    /// (<see cref="Synchronization.IRingSync.SkipSpinWait"/>) do, which is the
+    /// Linux futex wait (eventfd and Windows events skip it;
+    /// <c>SHM_WIN_ALLOW_SPIN=1</c> re-enables it on Windows).
     /// <list type="bullet">
-    /// <item>unset or invalid: -1, adaptive spin between
+    /// <item>unset or invalid: the default. <b>0 (no spin) on Linux</b>;
+    /// on Windows, where only <c>SHM_WIN_ALLOW_SPIN=1</c> spins at all,
+    /// adaptive, so that legacy switch keeps its meaning.</item>
+    /// <item><c>adaptive</c>: -1, adaptive spin between
     /// <see cref="SpinIterationsMin"/> and <see cref="SpinIterationsMax"/>
-    /// (starting at <see cref="SpinIterationsDefault"/>).</item>
+    /// (starting at <see cref="SpinIterationsDefault"/>), the pre-2026-12
+    /// Linux default.</item>
     /// <item>0: no spin; block in the wait primitive straight away.</item>
     /// <item>N &gt; 0: a fixed spin of N iterations (capped at
     /// <see cref="SpinIterationsMax"/>), no adaptation.</item>
     /// </list>
+    /// No spin is the default because the spin bought low-concurrency
+    /// latency at 2-3x the machine CPU and made latency 2-3x worse once cores
+    /// were oversubscribed; it also matches Windows and the Go prototype.
     /// </summary>
     public static readonly int RingSpinIterationsOverride = ParseRingSpinOverride(
-        Environment.GetEnvironmentVariable("SHM_FUTEX_SPIN_ITERATIONS"));
+        Environment.GetEnvironmentVariable("SHM_FUTEX_SPIN_ITERATIONS"), OperatingSystem.IsWindows());
 
-    internal static int ParseRingSpinOverride(string? value) =>
-        int.TryParse(value, System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out var n) && n >= 0
-            ? Math.Min(n, SpinIterationsMax)
-            : -1;
+    /// <summary>Value meaning "adaptive spin" (<c>SHM_FUTEX_SPIN_ITERATIONS=adaptive</c>).</summary>
+    public const int RingSpinAdaptive = -1;
+
+    internal static int ParseRingSpinOverride(string? value, bool isWindows)
+    {
+        if (string.Equals(value?.Trim(), "adaptive", StringComparison.OrdinalIgnoreCase))
+        {
+            return RingSpinAdaptive;
+        }
+        if (int.TryParse(value, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var n) && n >= 0)
+        {
+            return Math.Min(n, SpinIterationsMax);
+        }
+        return isWindows ? RingSpinAdaptive : 0;
+    }
 
     /// <summary>
     /// Writer-loop Phase 2 spin budget (iterations). Default 0 = NO SPIN,
