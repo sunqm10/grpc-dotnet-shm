@@ -351,18 +351,21 @@ change, "default" is the adaptive spin and "nospin" today's default.)
 
 ## Smoke (H3)
 
-Windows, `run_g3_matrix.sh --dotnet <private SDK> --shm-profile <p> --smoke`
-at `3cd89ed9`, clean tree: for each preset both suites, both arms, both
-models, unary and streaming, the preset's first payload, c1 and c10, 1 s
-warmup, 2 s, 1 repetition (not data). Output in `out/g3-smoke/windows/`
-(not committed).
+Windows, `run_g3_matrix.sh --dotnet <private SDK> --shm-profile <p> --smoke`,
+clean tree: for each preset both suites, both arms, both models, unary and
+streaming, the preset's first payload, c1 and c10, 1 s warmup, 2 s, 1
+repetition (not data). Output in `out/g3-smoke/windows/` (not committed).
+
+Close-out, at `94941dab` (the final transport code):
 
 | Preset | Files | Cells per file | Skipped | `shm_profile` | `connect` in every run | check_consistency |
 |---|---|---|---|---|---|---|
 | default | 4 | 16 | 0 | `default`, `{}`, in profile | yes | ringbench 0, official 0 flagged |
-| nospin | 4 | 16 | 0 | `nospin`, `SHM_FUTEX_SPIN_ITERATIONS=0`, in profile | yes | ringbench 0, official 0 (first attempt: 1 UDS c1 pair at 0.78 in a 2 s run; re-run clean) |
-| frame16k | 4 | 16 | 0 | `frame16k`, `SHM_FAIR_MAX_FRAME=16384`, **outside** the profile (script prints a NOTE) | yes | ringbench 0, official 0 |
-| eventfd | — | — | — | refused on Windows: "SHM profile eventfd runs on linux only" | — | — |
+| spin | 4 | 16 | 0 | `spin`, `SHM_FUTEX_SPIN_ITERATIONS=adaptive`, in profile | yes | ringbench 0, official 0 (first attempt flagged 3 + 1 pairs at 0.73-1.26, including a UDS pair, in 2 s single runs; re-run clean. On Windows this preset runs the same code as default) |
+
+Earlier, at `3cd89ed9` (before the close-out): default, the former nospin
+and frame16k all complete with 0 skipped and 0 flagged (nospin after one
+re-run); eventfd refused on Windows ("runs on linux only").
 
 All files: `complete: true`, `dirty: false`, every run has workload,
 transport, payload, concurrency, arm, model, connections, latency, machine
