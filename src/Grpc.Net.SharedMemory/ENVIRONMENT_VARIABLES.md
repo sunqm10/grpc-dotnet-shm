@@ -15,7 +15,7 @@ diagnostics, and incremental rollout of new wake paths.
 | Variable | Default | Purpose |
 |---|---|---|
 | `SHM_WIN_ALLOW_SPIN` | unset (=disable spin) | Legacy escape hatch on Windows. When set to `1`, restores the pre-2026 adaptive outer-spin behaviour in `ShmRing.WaitForData` / `WaitForSpace`. Costs ~5 % unary RT but recovers ~5.5× streaming-0B RT in pathological tight ping-pong cases. Production default is now no-spin (matches the Linux eventfd protocol). |
-| `SHM_EVENTFD_WAKE` | unset | Linux only. When set to `1`, opts the data-segment wake path into the new eventfd / SCM_RIGHTS implementation (see `LinuxDataSegWaker`). Default keeps the futex path. Mismatched peers (one side `1`, other side futex) negotiate during the connect handshake via `Segment.FinalizeDataSegWaker`. |
+| `SHM_EVENTFD_WAKE` | unset (= eventfd on Linux) | Linux only. Data segments use the eventfd / SCM_RIGHTS wake (see `LinuxDataSegWaker`) by default, the gRFC G3 Linux mechanism and Go's default; `0` selects the futex fallback. Control segments always use the futex path and exchange no eventfds (gRFC G3). A creator without eventfds serves no `.fds.sock`, and its opener then uses futex too; a failed handoff with a creator that does serve one is retried within the dial's setup budget (`ConnectTimeout`). The mechanism a connection selected is reported as `ShmConnection.WakeMechanism` (`eventfd`, `futex`, `windows-named-event`). |
 | `SHM_SAW_WRITERLOOP` | unset | Windows only. When set to `1`, enables the server WriterLoop's `SignalObjectAndWait` fast path: the deferred `SignalData` and the Phase 3 wait are combined into a single Win32 syscall, saving ~5–10 µs per RT under no-spin operation. |
 
 ## Diagnostic counters (zero overhead when unset)
@@ -88,10 +88,11 @@ With no environment variables set, the transport runs:
 
 - **No spin wait** on Windows: the ring's adaptive wait spin is off
   unless `SHM_WIN_ALLOW_SPIN=1`, and the WriterLoop spin is 0.
-- **Futex-based** wake on Linux (eventfd path is opt-in via
-  `SHM_EVENTFD_WAKE`). **No spin** before blocking on either path;
-  `SHM_FUTEX_SPIN_ITERATIONS=adaptive` (or `N`) opts the futex path into
-  the ring's pre-wait spin.
+- **eventfd-based** wake on Linux data segments (futex fallback via
+  `SHM_EVENTFD_WAKE=0`; control segments always futex). **No spin**
+  before blocking on either path; `SHM_FUTEX_SPIN_ITERATIONS=adaptive`
+  (or `N`) opts the futex path, and only it, into the ring's pre-wait
+  spin.
 - **Per-stream HTTP/2 flow control active** with a 32 MiB initial
   window (`InFlow` / `TrInFlow` + WU emission at limit/4). Connection-
   level FC remains elided — the ring's `WaitForSpace` provides
@@ -112,6 +113,7 @@ Every place the transport spends CPU instead of blocking, with its switch.
 | `ShmFrameWriter` WriterLoop Phase 2 | Writer idle, before blocking | 0 by default | `SHM_WRITER_SPIN_ITERATIONS` |
 | `ShmFrameWriter` WriterLoop Phase 2.5 | Writer idle, before blocking, single-stream connections only | One `Thread.Yield()` | none |
 | `ManualResetEventSlim` waits (writer ready signal, per-stream send-quota wake) | Writer idle; a sender out of flow-control window | .NET default `SpinCount` (35) | none |
+| `ReceiveStriper` stripe threads | A stripe idle, waiting for frames (`Task.Wait` on the channel's `WaitToReadAsync`) | The runtime's `Task.Wait` spin before it blocks | `SHM_RECEIVE_STRIPER=0` removes the stripes |
 | `ShmRing.Close` | Shutdown, while a waiter is inside the wait | `Thread.SpinWait(64)` until it leaves | none (shutdown only) |
 | `ShmStream.Dispose` | Shutdown, while ring operations finish | `SpinWait.SpinOnce()` | none (shutdown only) |
 | `ShmFrameWriter.TryCloseLease` | Shutdown, while an inline writer holds the lease | `Thread.Sleep(1)` polling, bounded | none (shutdown only) |

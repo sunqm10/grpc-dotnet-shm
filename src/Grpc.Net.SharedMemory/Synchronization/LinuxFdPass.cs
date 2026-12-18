@@ -218,34 +218,22 @@ internal sealed partial class LinuxFdPassServer : IDisposable
                 return;
             }
 
-            // Hand off to a worker Task so a slow opener doesn't stall
-            // other concurrent opens. We use a TaskCompletionSource so the
-            // Task reference is published into _activeWorkers BEFORE the
-            // worker body has a chance to run-and-remove (otherwise a fast
-            // worker can complete its TryRemove against an empty dict and
-            // leave a stale entry once the late TryAdd lands).
-            //
-            // We do NOT pass _cts.Token to StartNew: if Dispose cancels
-            // the CTS between Accept and StartNew, a cancelled task body
-            // never runs and the accepted socket would leak its fd. The
-            // worker body itself observes Dispose via the Worker.Run
-            // try/finally which always disposes _conn.
+            // Serve the opener right here on the accept thread. A data
+            // segment has exactly one opener, the send is one sendmsg bounded
+            // by SO_SNDTIMEO, and a pool work item could queue behind pending
+            // accepts that themselves wait for this opener (finding
+            // linux-paths-02: the opener's receive then timed out and it fell
+            // back to futex). Tracked in _activeWorkers for Dispose's drain.
             var worker = new Worker(conn, _creatorReadFd, _openerReadFd, ownerUid);
             var tcs = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             _activeWorkers.TryAdd(tcs.Task, 0);
-            ThreadPool.UnsafeQueueUserWorkItem(static s =>
-                {
-                    var (w, t, dict) = s;
-                    try { w.Run(); }
-                    finally
-                    {
-                        dict.TryRemove(t.Task, out _);
-                        t.TrySetResult(true);
-                    }
-                },
-                (worker, tcs, _activeWorkers),
-                preferLocal: false);
+            try { worker.Run(); }
+            finally
+            {
+                _activeWorkers.TryRemove(tcs.Task, out _);
+                tcs.TrySetResult(true);
+            }
         }
     }
 
@@ -349,6 +337,42 @@ internal static partial class LinuxFdPassClient
     /// <c>null</c> if the socket file is absent (fast-fail; opener
     /// falls back to futex) or if any subsequent step fails.</returns>
     public static int[]? TryReceive(string segmentFilePath)
+        => TryReceive(segmentFilePath, DateTime.UtcNow + TimeSpan.FromSeconds(5));
+
+    /// <summary>
+    /// As <see cref="TryReceive(string)"/>, retrying a failed exchange
+    /// (connect, receive timeout, short read, bad token) until
+    /// <paramref name="deadline"/>: gRFC G3 requires a transient handoff
+    /// failure to be retried within the setup budget, not to select the futex
+    /// fallback by accident of timing. An absent socket (the creator does not
+    /// use eventfds) still returns null at once.
+    /// </summary>
+    public static int[]? TryReceive(string segmentFilePath, DateTime deadline)
+    {
+        if (!LinuxFdPassWire.IsSupported)
+        {
+            return null;
+        }
+        var sockPath = LinuxFdPass.SocketPathFor(segmentFilePath);
+        while (true)
+        {
+            if (!System.IO.File.Exists(sockPath))
+            {
+                return null;
+            }
+            var remaining = deadline - DateTime.UtcNow;
+            var fds = TryReceiveOnce(segmentFilePath,
+                remaining > TimeSpan.FromSeconds(5) ? TimeSpan.FromSeconds(5)
+                : remaining > TimeSpan.FromMilliseconds(100) ? remaining : TimeSpan.FromMilliseconds(100));
+            if (fds != null || DateTime.UtcNow >= deadline)
+            {
+                return fds;
+            }
+            Thread.Sleep(5);
+        }
+    }
+
+    private static int[]? TryReceiveOnce(string segmentFilePath, TimeSpan attemptBudget)
     {
         // Same 64-bit gate as the server side — on 32-bit Linux we
         // cannot safely use the hand-rolled msghdr layout.
@@ -365,7 +389,7 @@ internal static partial class LinuxFdPassClient
             return null;
         }
 
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        var deadline = DateTime.UtcNow + attemptBudget;
         Socket? conn = null;
         try
         {
@@ -386,7 +410,7 @@ internal static partial class LinuxFdPassClient
                 }
             }
 
-            conn.ReceiveTimeout = 5000;
+            conn.ReceiveTimeout = (int)Math.Max(100, (deadline - DateTime.UtcNow).TotalMilliseconds);
             var rawFd = (int)conn.SafeHandle.DangerousGetHandle().ToInt64();
             return LinuxFdPassWire.RecvTokenAndFds(rawFd);
         }

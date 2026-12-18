@@ -129,6 +129,48 @@ internal sealed class ShmFrameWriter : IDisposable
     // mutates this map; other threads only call NotifyQuotaUpdated
     // which signals _readySignal.
     private readonly Dictionary<uint, LinkedList<FrameEntry>> _deferred = new();
+
+    /// <summary>
+    /// The stream object of every stream with frames in <see cref="_deferred"/>
+    /// (written under the writer lease, read by the frame reader). A stream
+    /// disposed locally after fire-and-forget sends leaves StreamMap while
+    /// its frames are still parked for credit; the writer keeps sending them
+    /// against this object's window, and the connection keeps routing the
+    /// peer's WINDOW_UPDATEs for the stream here (finding ordering-flow-01).
+    /// </summary>
+    internal readonly System.Collections.Concurrent.ConcurrentDictionary<uint, ShmGrpcStream> ParkedStreams = new();
+
+    /// <summary>
+    /// The stream a queued frame belongs to: from StreamMap, or, for a server
+    /// stream its handler already disposed, from <see cref="ParkedStreams"/>.
+    /// A server stream is kept there from the writer's first DATA frame for
+    /// it until its trailers (or RST_STREAM) are written, so the peer's
+    /// WINDOW_UPDATEs for every byte keep reaching it after the handler is
+    /// gone (finding ordering-flow-01).
+    /// </summary>
+    private ShmGrpcStream? ResolveStreamLocked(uint streamId)
+    {
+        ShmGrpcStream? stream = null;
+        StreamMap?.TryGetValue(streamId, out stream);
+        if (stream == null)
+        {
+            ParkedStreams.TryGetValue(streamId, out stream);
+        }
+        else if (!stream.IsClientStream)
+        {
+            ParkedStreams[streamId] = stream;
+        }
+        return stream;
+    }
+
+    /// <summary>The stream's last frame is on the ring: stop tracking it.</summary>
+    private void OnStreamEndWritten(in FrameEntry entry)
+    {
+        if (entry.StreamId != 0 && (entry.Type == FrameType.Trailers || entry.Type == FrameType.Cancel))
+        {
+            ParkedStreams.TryRemove(entry.StreamId, out _);
+        }
+    }
     private int _deferredCount; // fast empty-check; mirrors _deferred values' sum of Count
 
     // Bench-only: lookup from streamId → ShmGrpcStream, used by WriterLoop to
@@ -518,6 +560,12 @@ internal sealed class ShmFrameWriter : IDisposable
     /// generic byte-payload <see cref="FrameProtocol.WriteFrame"/>.
     /// </summary>
     private void WriteFrameEntryToRing(in FrameEntry entry)
+    {
+        WriteFrameEntryToRingCore(in entry);
+        OnStreamEndWritten(in entry);
+    }
+
+    private void WriteFrameEntryToRingCore(in FrameEntry entry)
     {
         if (entry.DecodedHeader is not null)
         {
@@ -1024,6 +1072,7 @@ internal sealed class ShmFrameWriter : IDisposable
             kvp.Value.Clear();
         }
         _deferred.Clear();
+        ParkedStreams.Clear();
         _deferredCount = 0;
     }
 
@@ -1130,23 +1179,47 @@ internal sealed class ShmFrameWriter : IDisposable
                     // deferred (which tracks bytes already written and
                     // resumes from offset); supporting that here would
                     // require richer DeferredEntry state.
+                    // Per-stream FIFO first, whether or not the stream is
+                    // still in StreamMap: a Message must never overtake
+                    // frames of its stream parked in _deferred (finding
+                    // ordering-flow-01: a stream disposed after
+                    // fire-and-forget sends had its later messages written
+                    // ahead of the parked ones).
+                    if (entry.Type == FrameType.Message && TryParkBehindDeferredLocked(in entry))
+                    {
+                        batch[i] = default;
+                        continue;
+                    }
+
                     if (entry.Type == FrameType.Message
                         && entry.Length <= ShmConstants.InitialWindowSize)
                     {
-                        ShmGrpcStream? fairStream = null;
-                        StreamMap?.TryGetValue(entry.StreamId, out fairStream);
-                        if (fairStream != null)
+                        var fairStream = ResolveStreamLocked(entry.StreamId);
+                        if (fairStream != null && fairStream.SendQuota < entry.Length)
                         {
-                            var hasDeferred = _deferred.TryGetValue(entry.StreamId, out var dq)
-                                && dq.Count > 0;
-                            if (hasDeferred || fairStream.SendQuota < entry.Length)
+                            // Not enough credit for the whole message: send
+                            // what the window allows, in frames sized to the
+                            // grant, and park the rest (finding
+                            // ordering-flow-02: waiting for the whole
+                            // message's credit could wait forever).
+                            _ring.EndBatchWrite();
+                            DrainControlFrames();
+                            int written;
+                            try
                             {
-                                if (dq == null)
-                                {
-                                    dq = new LinkedList<FrameEntry>();
-                                    _deferred[entry.StreamId] = dq;
-                                }
-                                dq.AddLast(entry);
+                                written = TryWriteChunkedMessageNonBlocking(in entry, fairStream, 0);
+                            }
+                            finally
+                            {
+                                _ring.BeginBatchWrite();
+                            }
+                            if (written < entry.Length)
+                            {
+                                var parked = entry;
+                                parked.BytesWritten = written;
+                                var dq = new LinkedList<FrameEntry>();
+                                _deferred[entry.StreamId] = dq;
+                                dq.AddLast(parked);
                                 _deferredCount++;
                                 // Ownership of pooled buffer + completion
                                 // signal transfers to _deferred. Clear the
@@ -1155,16 +1228,17 @@ internal sealed class ShmFrameWriter : IDisposable
                                 batch[i] = default;
                                 // Stream-ordering preservation: also park
                                 // forward same-stream entries (HalfClose,
-                                // Trailers, follow-up Messages) so the
-                                // wire order behind our parked Message is
-                                // never re-ordered through the LARGE-
-                                // message TryDrain resume.
+                                // Trailers, follow-up Messages).
                                 ParkForwardSameStreamLocked(batch, i + 1, count, entry.StreamId, dq);
                                 continue;
                             }
+                            // Fully written: fall through to the ownership
+                            // release at the end of the iteration.
                         }
-
-                        WriteMessageEntryInBatch(in entry, fairStream);
+                        else
+                        {
+                            WriteMessageEntryInBatch(in entry, fairStream);
+                        }
                     }
                     else if (entry.Type == FrameType.Message)
                     {
@@ -1192,8 +1266,7 @@ internal sealed class ShmFrameWriter : IDisposable
                         // codec rejects that with
                         // "stream ended mid-LPM" — see
                         // Http2Codec.Read.cs ~line 695).
-                        ShmGrpcStream? fairStream = null;
-                        StreamMap?.TryGetValue(entry.StreamId, out fairStream);
+                        var fairStream = ResolveStreamLocked(entry.StreamId);
 
                         // Partial-write defer path: applies to BOTH
                         // signal-bearing (EnqueueZeroCopyAndWait) and
@@ -1207,24 +1280,9 @@ internal sealed class ShmFrameWriter : IDisposable
                         // LPM accumulator gets all bytes.
                         if (fairStream != null)
                         {
-                            var hasDeferred = _deferred.TryGetValue(entry.StreamId, out var dq)
-                                && dq.Count > 0;
-                            if (hasDeferred)
-                            {
-                                // Pre-existing entry on this stream is
-                                // ahead of us in FIFO; just park behind
-                                // it and let TryDrainDeferredLocked
-                                // process us when it gets here.
-                                if (dq == null)
-                                {
-                                    dq = new LinkedList<FrameEntry>();
-                                    _deferred[entry.StreamId] = dq;
-                                }
-                                dq.AddLast(entry);
-                                _deferredCount++;
-                                batch[i] = default;
-                                continue;
-                            }
+                            // (Parking behind this stream's deferred frames
+                            // was done above for every Message.)
+                            LinkedList<FrameEntry>? dq = null;
 
                             // Exit batch mode for chunked writes — peer
                             // reader must be signaled per chunk to drive
@@ -1458,13 +1516,15 @@ internal sealed class ShmFrameWriter : IDisposable
         while (offset < totalLen)
         {
             var remainingLen = totalLen - offset;
-            var chunkSize = Math.Min(maxFramePayload, remainingLen);
             // Round-10 DEFER-1: reserve BOTH per-stream + conn-level
             // quota atomically (RFC 7540/9113 §6.9.1 "either window"
-            // MUST). On failure (either window insufficient) we return
-            // the current offset so the writer task can park the entry
-            // in _deferred and resume after the next WU.
-            if (!fairStream.TryReserveSendQuotaWithConn(chunkSize))
+            // MUST), as much as is available up to a full frame, and size
+            // the frame to the grant (finding ordering-flow-02: waiting for a
+            // whole frame of credit could wait forever). With none available
+            // we return the current offset so the writer task can park the
+            // entry in _deferred and resume after the next WU.
+            var chunkSize = fairStream.TryReserveSendQuotaUpTo(Math.Min(maxFramePayload, remainingLen));
+            if (chunkSize == 0)
             {
                 return offset;
             }
@@ -1613,6 +1673,42 @@ internal sealed class ShmFrameWriter : IDisposable
             StreamMap?.TryGetValue(streamId, out fairStream);
             if (fairStream == null)
             {
+                ParkedStreams.TryGetValue(streamId, out var gone);
+                if (gone != null && (gone.IsCancelled || gone.WasRefused))
+                {
+                    // Reset, by the peer (RST_STREAM) or locally (we sent
+                    // one): nothing more may be sent on the stream (RFC 7540
+                    // 6.4), not the rest of a message and not its trailers
+                    // (finding ordering-flow-01).
+                    while (queue.First != null)
+                    {
+                        var ent = queue.First.Value;
+                        queue.RemoveFirst();
+                        _deferredCount--;
+                        if (ent.ReturnToPool != null)
+                            ArrayPool<byte>.Shared.Return(ent.ReturnToPool);
+                        ent.CompletionSignal?.Set();
+                        anyProgress = true;
+                    }
+                    (toRemove ??= new List<uint>()).Add(streamId);
+                    ParkedStreams.TryRemove(streamId, out _);
+                    continue;
+                }
+                if (gone != null && !gone.IsClientStream)
+                {
+                    // A server stream whose handler returned right after
+                    // fire-and-forget sends: the client still expects every
+                    // message, in order, and then the status. Keep sending
+                    // against the stream's own window (its WINDOW_UPDATEs
+                    // are still routed to it, see ParkedStreams); the
+                    // stream-gone path below dropped the messages that had
+                    // not started and still sent TRAILERS(OK) (finding
+                    // ordering-flow-01).
+                    fairStream = gone;
+                }
+            }
+            if (fairStream == null)
+            {
                 // Stream was removed from StreamMap (typically because
                 // <see cref="ShmGrpcStream.Dispose"/> ran after the
                 // caller used the fire-and-forget
@@ -1730,7 +1826,10 @@ internal sealed class ShmFrameWriter : IDisposable
                     continue;
                 }
 
-                if (ent.Length > ShmConstants.InitialWindowSize || ent.BytesWritten > 0)
+                // Every Message resumes through the non-blocking chunked
+                // writer: frames sized to the credit available, the rest
+                // stays parked (finding ordering-flow-02; a small message
+                // used to wait for its whole length of credit).
                 {
                     // Chunked-write entry. Use non-blocking helper so the
                     // writer task can hop to other streams between WU
@@ -1773,17 +1872,6 @@ internal sealed class ShmFrameWriter : IDisposable
                     // arrives again.
                     break;
                 }
-
-                // Small message (<= window) legacy path: defer until full
-                // quota is available, then dispatch in one go.
-                if (fairStream.SendQuota < ent.Length) break;
-                queue.RemoveFirst();
-                _deferredCount--;
-                WriteMessageEntryInBatch(in ent, fairStream);
-                if (ent.ReturnToPool != null)
-                    ArrayPool<byte>.Shared.Return(ent.ReturnToPool);
-                ent.CompletionSignal?.Set();
-                anyProgress = true;
             }
 
             if (queue.Count == 0)
@@ -1793,7 +1881,9 @@ internal sealed class ShmFrameWriter : IDisposable
         if (toRemove != null)
         {
             foreach (var sid in toRemove)
+            {
                 _deferred.Remove(sid);
+            }
         }
         return anyProgress;
     }
@@ -2104,6 +2194,7 @@ internal sealed class ShmFrameWriter : IDisposable
         if (TryParkBehindDeferredLocked(in entry))
             return;
         FrameProtocol.WriteTrailersFrame(_ring, streamId, trailers, ct);
+        OnStreamEndWritten(in entry);
     }
 
     /// <summary>
@@ -2227,14 +2318,20 @@ internal sealed class ShmFrameWriter : IDisposable
         // protobuf directly into the ring reservation. No CodedOutputStream,
         // no intermediate buffer, no Stream abstraction — one copy from
         // protobuf fields to ring memory.
-        if (framePayloadSize <= singleFrameThreshold)
+        // Flush pending Ping/Pong control frames before the message write so
+        // keepalive stays responsive during long batches. Under flow control
+        // the single-frame path needs the whole frame's credit now; without
+        // it the message goes out in frames sized to the credit available
+        // (RingFrameStream below) instead of waiting for credit that may
+        // never be granted (finding ordering-flow-02).
+        var singleFrame = framePayloadSize <= singleFrameThreshold;
+        if (singleFrame && fairStream != null)
         {
-            // Flush pending Ping/Pong control frames before the message
-            // write so keepalive stays responsive during long batches,
-            // then reserve per-stream H2 send quota for the chunk
-            // (blocks until peer grants enough WINDOW_UPDATE credit).
-            if (fairStream != null) DrainControlFrames();
-            fairStream?.ReserveSendQuotaOrBlock(framePayloadSize, fairStream != null ? DrainControlFrames : null, ct);
+            DrainControlFrames();
+            singleFrame = fairStream.TryReserveSendQuotaWithConn(framePayloadSize);
+        }
+        if (singleFrame)
+        {
             bool quotaAlreadyReserved = fairStream != null;
             var totalSize = wireHdrSize + framePayloadSize;
             // Refund quota if any post-debit operation throws BEFORE we
@@ -2355,10 +2452,14 @@ internal sealed class ShmFrameWriter : IDisposable
             var chunkPayload = Math.Min(_maxFramePayload, _remainingPayload);
             // Flush pending Ping/Pong control traffic before each chunk
             // for keepalive responsiveness, then reserve per-stream H2
-            // send quota for this chunk (blocks until peer grants enough
-            // WINDOW_UPDATE credit). gRFC SHM v3.4+ FC.
-            if (_fairStream != null) _owner.DrainControlFrames();
-            _fairStream?.ReserveSendQuotaOrBlock(chunkPayload, _fairStream != null ? _owner.DrainControlFrames : null, _ct);
+            // send quota for this chunk: whatever is available up to the
+            // frame size, and the frame is sized to it (blocks only while
+            // there is none). gRFC SHM v3.4+ FC; RFC 9113 6.9.1.
+            if (_fairStream != null)
+            {
+                _owner.DrainControlFrames();
+                chunkPayload = _fairStream.ReserveSendQuotaUpToOrBlock(chunkPayload, _owner.DrainControlFrames, _ct);
+            }
             // Refund send quota if ring reservation throws (e.g., RingClosed,
             // OperationCanceled): we have debited chunkPayload bytes but
             // never put them on the wire, so peer will never emit WU to
@@ -2787,8 +2888,7 @@ internal sealed class ShmFrameWriter : IDisposable
                 }
                 var isLast = (entry.Flags & MessageFlags.More) == 0;
                 var extraFlags = (byte)(entry.Flags & ~MessageFlags.More);
-                ShmGrpcStream? fairStream = null;
-                StreamMap?.TryGetValue(entry.StreamId, out fairStream);
+                var fairStream = ResolveStreamLocked(entry.StreamId);
 
                 // ANOTHER stream's Message: write what its send window allows
                 // now and park the rest in _deferred, exactly as FlushBatch

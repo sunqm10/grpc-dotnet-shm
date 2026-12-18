@@ -113,6 +113,15 @@ internal static partial class Http2Codec
         /// stream-level over-window enforcement via <c>InFlow.OnData</c>.
         /// </summary>
         public Action<uint, uint>? OnDataFrame;
+
+        /// <summary>
+        /// Whether a stream still exists locally (wired by
+        /// <see cref="ShmConnection"/>). A zero-copy chain whose stream is
+        /// gone (reset or disposed locally mid-message) is dropped when the
+        /// reader idles with the chain's hold active, so a peer that stops
+        /// sending after our RST_STREAM cannot pin the ring.
+        /// </summary>
+        public Func<uint, bool>? IsStreamLive;
     }
 
     private static void EnqueuePendingFrame(
@@ -165,6 +174,9 @@ internal static partial class Http2Codec
     {
         None = 0,
         ChainZcInProgress = 1,
+        // The chain's stream is gone locally: its hold was released and the
+        // rest of the message (ChainRemaining body bytes) is read and dropped.
+        ChainDiscard = 2,
     }
 
     /// <summary>Accumulates a single in-progress gRPC LPM message across multiple DATA frames.</summary>
@@ -237,6 +249,45 @@ internal static partial class Http2Codec
     internal static void SetOnDataFrame(ShmRing ring, Action<uint, uint>? cb)
     {
         GetState(ring).OnDataFrame = cb;
+    }
+
+    /// <summary>
+    /// Wires the local stream-liveness check and the reader-idle hook that
+    /// drops zero-copy chains of streams that are gone (conformance finding
+    /// chainzc-anchor-leak-on-local-reset). Same wiring lifetime contract as
+    /// <see cref="SetOnMessageStart"/>.
+    /// </summary>
+    internal static void SetStreamLiveness(ShmRing ring, Func<uint, bool>? isStreamLive)
+    {
+        var state = GetState(ring);
+        state.IsStreamLive = isStreamLive;
+        ring.ReaderIdleWhileHeld = isStreamLive == null ? null : () => AbandonDeadChains(ring, state);
+    }
+
+    /// <summary>
+    /// Reader thread: a chain in progress whose stream no longer exists
+    /// locally will never be consumed, and its peer may never finish it (the
+    /// peer stops a stream's DATA after our RST_STREAM). Close its hold now
+    /// and drop the rest of its message as it arrives.
+    /// </summary>
+    private static void AbandonDeadChains(ShmRing ring, Http2DecoderState state)
+    {
+        var isLive = state.IsStreamLive;
+        if (isLive == null || !ring.IsChainOpen)
+        {
+            return;
+        }
+        foreach (var (streamId, acc) in state.LpmAccumulators)
+        {
+            if (acc.Mode == AccMode.ChainZcInProgress && !isLive(streamId))
+            {
+                acc.Mode = AccMode.ChainDiscard;
+                ring.CloseZcChain();
+                // Views of the chain nobody will read: copy them out so the
+                // hold can end (CloseZcChain ends it once they are released).
+                ring.DetachUntouchedZcViews();
+            }
+        }
     }
 
     // ===== LPM accumulator dict access helpers (single-threaded reader) =====
@@ -512,6 +563,22 @@ internal static partial class Http2Codec
         // ShmRing). Pre-empts both the single-frame fast path and the
         // accumulator slow path. ===
         var existedAcc = TryGetAcc(state, streamId, out var existingAcc);
+        if (existedAcc && existingAcc!.Mode == AccMode.ChainDiscard)
+        {
+            // The rest of a message whose stream is gone locally: drop it.
+            ring.CommitReadRaw(baseCommitReadIdx, totalBytes);
+            existingAcc.ChainRemaining -= bodyLength;
+            if (existingAcc.ChainRemaining <= 0 || endStream)
+            {
+                if (endStream)
+                {
+                    state.StreamsWithInitialHeaders.Remove(streamId);
+                }
+                RemoveAcc(state, streamId, out _);
+                existingAcc.Reset();
+            }
+            return null;
+        }
         if (existedAcc && existingAcc!.Mode == AccMode.ChainZcInProgress)
         {
             return EmitChainContinuation(

@@ -99,6 +99,66 @@ public class ConnectionShutdownTests
         Assert.That((await WaitForLossAsync(notStarted)).Unprocessed, Is.True);
     }
 
+    /// <summary>
+    /// close-failure-client-never-publishes-closed: a disposing client sent
+    /// GOAWAY but never set its ring's Closed flag (only the server did), and
+    /// the server's peer-gone path never ended its accept loop. The server
+    /// kept every dead client connection (reader, writer and stripe threads,
+    /// the mapping) until some later CONNECT purged it.
+    /// </summary>
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task ClientDispose_PublishesClosed_AndTheServerConnectionEnds()
+    {
+        var name = $"grpc_test_{Guid.NewGuid():N}";
+        using var server = ShmConnection.CreateAsServer(name, ringCapacity: 64 * 1024, maxStreams: 100);
+        var client = ShmConnection.ConnectAsClient(name);
+        var accepting = Task.Run(async () =>
+        {
+            await foreach (var _ in server.AcceptStreamsAsync())
+            {
+            }
+        });
+
+        client.Dispose();
+
+        Assert.That(SpinWait.SpinUntil(() => server.RxRing.IsClosed, TimeSpan.FromSeconds(10)), Is.True,
+            "the client must close the ring it produces");
+        Assert.That(await Task.WhenAny(accepting, Task.Delay(TimeSpan.FromSeconds(10))), Is.SameAs(accepting),
+            "the server's accept loop must end once the client is gone");
+    }
+
+    /// <summary>
+    /// lifetimes-05: a connection disposed on its own frame-reader thread (a
+    /// drained pooled connection whose last stream ends on TRAILERS, or any
+    /// handler running inline on the reader) skipped unmapping its segment to
+    /// avoid unmapping under the reader, and nothing unmapped it later: the
+    /// mapping, file handle and eventfds leaked for good.
+    /// </summary>
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task DisposeOnTheReaderThread_StillUnmapsTheSegment()
+    {
+        var name = $"grpc_test_{Guid.NewGuid():N}";
+        using var server = ShmConnection.CreateAsServer(name, ringCapacity: 64 * 1024, maxStreams: 100);
+        var client = ShmConnection.ConnectAsClient(name);
+        var disposedOnReader = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.GoAwayReceived += (_, _) =>
+        {
+            disposedOnReader.TrySetResult(Thread.CurrentThread.Name?.StartsWith("ShmFrameReader", StringComparison.Ordinal) == true);
+            client.Dispose();
+        };
+
+        server.SendGoAway("going away");
+
+        Assert.That(await disposedOnReader.Task.WaitAsync(TimeSpan.FromSeconds(10)), Is.True,
+            "test sanity: the dispose must run on the reader thread");
+        var segment = typeof(ShmConnection).GetField("_segment", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var disposed = typeof(Segment).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.That(SpinWait.SpinUntil(() => (int)disposed.GetValue(segment)! != 0, TimeSpan.FromSeconds(10)), Is.True,
+            "the segment must be unmapped once the reader has exited");
+    }
+
     private static ShmConnectionLostException? Loss(ShmGrpcStream stream) =>
         (ShmConnectionLostException?)typeof(ShmGrpcStream)
             .GetField("_connectionLoss", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(stream);

@@ -71,9 +71,15 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     /// <see cref="DisposeAsync"/> can await it. Centralises the fire-and-forget
     /// + error-observation pattern used in cleanup, purge, and connection-closed paths.
     /// </summary>
-    private Task TrackDisposeAsync(ShmPooledConnection connection, string caller)
+    private Task TrackDisposeAsync(ShmPooledConnection connection, string caller, bool offThread = false)
     {
-        var task = connection.DisposeAsync().AsTask().ContinueWith(
+        // offThread: the caller may be the connection's own frame-reader
+        // thread (a drained connection's last stream ending on TRAILERS), which
+        // must not run the connection's teardown itself.
+        var dispose = offThread
+            ? Task.Run(() => connection.DisposeAsync().AsTask())
+            : connection.DisposeAsync().AsTask();
+        var task = dispose.ContinueWith(
             static (t, state) => Debug.WriteLineIf(t.IsFaulted,
                 $"ShmConnectionPool [{state}]: dispose error: {t.Exception?.Message}"),
             caller,
@@ -185,13 +191,22 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     /// is reached, and no stream slot becomes available within <see cref="ShmClientTransportOptions.ConnectTimeout"/>.
     /// </exception>
     public ValueTask<ShmPooledConnection> GetConnectionAsync(CancellationToken cancellationToken)
+        => GetConnectionAsync(cancellationToken, atQueueFront: false);
+
+    /// <summary>
+    /// As <see cref="GetConnectionAsync(CancellationToken)"/>; with
+    /// <paramref name="atQueueFront"/> a caller that has to wait for a stream
+    /// slot queues ahead of every other waiter (a call the server refused
+    /// with REFUSED_STREAM after it had already reached the front).
+    /// </summary>
+    internal ValueTask<ShmPooledConnection> GetConnectionAsync(CancellationToken cancellationToken, bool atQueueFront)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         // Callers already queued for a stream slot go first.
         if (Volatile.Read(ref _waiterCount) != 0)
         {
-            return new ValueTask<ShmPooledConnection>(GetConnectionSlowAsync(cancellationToken));
+            return new ValueTask<ShmPooledConnection>(GetConnectionSlowAsync(cancellationToken, atQueueFront));
         }
 
         // Lock-free fast path: if the cached first connection has capacity,
@@ -211,7 +226,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         }
 
         // Slow path: need to create a new connection or wait for capacity.
-        return new ValueTask<ShmPooledConnection>(GetConnectionSlowAsync(cancellationToken));
+        return new ValueTask<ShmPooledConnection>(GetConnectionSlowAsync(cancellationToken, atQueueFront));
     }
 
     /// <summary>
@@ -264,7 +279,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
     /// <summary>
     /// Slow path: either creates a new connection or waits for a stream slot.
     /// </summary>
-    private async Task<ShmPooledConnection> GetConnectionSlowAsync(CancellationToken cancellationToken)
+    private async Task<ShmPooledConnection> GetConnectionSlowAsync(CancellationToken cancellationToken, bool atQueueFront = false)
     {
         using var timeoutCts = new CancellationTokenSource(_options.ConnectTimeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
@@ -273,7 +288,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         // True while this caller holds a wake for a freed slot it has not
         // used: if it leaves without taking a slot, the wake passes on.
         var holdsWake = false;
-        var requeueAtFront = false;
+        var requeueAtFront = atQueueFront;
         try
         {
             while (true)
@@ -556,7 +571,7 @@ internal sealed class ShmConnectionPool : IAsyncDisposable
         SignalStreamAvailable(wakeAll: true);
 
         // Track the dispose task so DisposeAsync can await it.
-        TrackDisposeAsync(connection, nameof(OnConnectionClosed));
+        TrackDisposeAsync(connection, nameof(OnConnectionClosed), offThread: true);
     }
 
     /// <summary>

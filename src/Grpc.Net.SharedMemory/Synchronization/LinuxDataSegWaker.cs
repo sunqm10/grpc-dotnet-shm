@@ -207,15 +207,22 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
                 ctReg = cancellationToken.UnsafeRegister(s_ctCancelWake, _myReadFdBoxed);
             }
 
-            if (timeout.HasValue && timeout.Value < TimeSpan.MaxValue)
+            // The eventfds are nonblocking (as the gRFC specifies and Go
+            // creates them; O_NONBLOCK lives on the open file description,
+            // so descriptors received from a Go creator are nonblocking
+            // too). Always block in poll(POLLIN), then read; a read that
+            // finds the counter already drained (EAGAIN: another parker on
+            // this fd took it) is a spurious wake, reported as 0 like a
+            // timeout. Reading straight away busy-looped on a nonblocking fd
+            // (finding linux-paths-04).
+            var ms = timeout.HasValue && timeout.Value < TimeSpan.MaxValue
+                ? (int)Math.Min(int.MaxValue, Math.Max(0, timeout.Value.TotalMilliseconds))
+                : -1;
+            var pollResult = Poll(MyReadFd, ms);
+            if (pollResult <= 0)
             {
-                var ms = (int)Math.Min(int.MaxValue, Math.Max(0, timeout.Value.TotalMilliseconds));
-                var pollResult = Poll(MyReadFd, ms);
-                if (pollResult <= 0)
-                {
-                    // 0 = timeout; -1 = error (closed, EBADF).
-                    return 0;
-                }
+                // 0 = timeout; -1 = error (closed, EBADF).
+                return 0;
             }
 
             Span<byte> buf = stackalloc byte[8];
@@ -339,7 +346,7 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
         // EFD_CLOEXEC (0x80000 / O_CLOEXEC on Linux): prevent the wake fd
         // from leaking into any child process spawned by the host (e.g.
         // gRPC server processes that fork worker bins).
-        var fd = eventfd(0, EFD_CLOEXEC);
+        var fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (fd < 0)
         {
             var err = Marshal.GetLastWin32Error();
@@ -356,6 +363,8 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
     // platforms grpc-dotnet-shm currently supports). Matches the
     // EFD_CLOEXEC constant defined in <sys/eventfd.h>.
     private const int EFD_CLOEXEC = 0x80000;
+    // O_NONBLOCK on Linux; EFD_NONBLOCK in <sys/eventfd.h>.
+    private const int EFD_NONBLOCK = 0x800;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pollfd

@@ -30,13 +30,19 @@ public readonly struct FramePayload
 
     private readonly byte[]? _pooledBuffer;
 
-    // Speculative: ring ref + reserved bytes for safety margin release.
-    private readonly ShmRing? _speculativeRing;
-    private readonly int _speculativeBytes;
+    // Speculative zero copy: the view of ring memory (null otherwise).
+    private readonly ZcView? _zc;
+    private readonly ReadOnlyMemory<byte> _memory;
 
-    public ReadOnlyMemory<byte> Memory { get; }
+    /// <summary>
+    /// The payload bytes. For a zero-copy view, the first access marks the
+    /// view as in use: from then on it stays a view of ring memory until
+    /// <see cref="Release"/>. A view nobody has accessed may be copied out by
+    /// the reader so it stops pinning the ring (see <see cref="ZcView"/>).
+    /// </summary>
+    public ReadOnlyMemory<byte> Memory => _zc is { } zc ? zc.Claim() : _memory;
 
-    public int Length => Memory.Length;
+    public int Length => _memory.Length;
 
     /// <summary>
     /// True if this payload is a speculative zero-copy view of ring memory
@@ -44,7 +50,7 @@ public readonly struct FramePayload
     /// assemblers to decide whether to chain segments (preserving ZC) or
     /// copy into a contiguous buffer (compressed-message path needs that).
     /// </summary>
-    public bool IsSpeculativeZeroCopy => _speculativeRing != null;
+    public bool IsSpeculativeZeroCopy => _zc != null;
 
     /// <summary>
     /// Round-7 PR-B object passthrough: when this payload carries a HEADERS
@@ -59,13 +65,11 @@ public readonly struct FramePayload
     public object? DecodedHeader { get; }
 
     private FramePayload(ReadOnlyMemory<byte> memory, byte[]? pooledBuffer,
-        ShmRing? speculativeRing = null, int speculativeBytes = 0,
-        object? decodedHeader = null)
+        ZcView? zc = null, object? decodedHeader = null)
     {
-        Memory = memory;
+        _memory = memory;
         _pooledBuffer = pooledBuffer;
-        _speculativeRing = speculativeRing;
-        _speculativeBytes = speculativeBytes;
+        _zc = zc;
         DecodedHeader = decodedHeader;
     }
 
@@ -90,55 +94,144 @@ public readonly struct FramePayload
     }
 
     /// <summary>
-    /// Creates a speculative zero-copy payload. CommitRead has already been
-    /// called and SpeculativeReservedBytes incremented. Release decrements
-    /// SpeculativeReservedBytes to restore writer capacity.
+    /// Creates a speculative zero-copy payload over ring memory held by the
+    /// ring's active hold. The caller has already added
+    /// <paramref name="reservedBytes"/> to
+    /// <see cref="ShmRing.SpeculativeReservedBytes"/>; <see cref="Release"/>
+    /// gives them back. Reader thread only.
     /// </summary>
     internal static FramePayload FromRingMemorySpeculative(ReadOnlyMemory<byte> memory, ShmRing ring, int reservedBytes)
     {
-        return new FramePayload(memory, null, speculativeRing: ring, speculativeBytes: reservedBytes);
+        return new FramePayload(memory, null, zc: ring.CreateZcView(memory, reservedBytes));
     }
 
+    /// <summary>
+    /// Returns the pooled buffer, or gives a zero-copy view's ring bytes back.
+    /// Idempotent for zero-copy views.
+    /// </summary>
     public void Release()
     {
         if (_pooledBuffer != null)
         {
             ArrayPool<byte>.Shared.Return(_pooledBuffer);
         }
+        _zc?.Release();
+    }
+}
 
-        // Restore writer capacity by releasing the speculative reservation.
-        if (_speculativeRing != null)
+/// <summary>
+/// A zero-copy view of ring memory under the ring's active hold.
+/// </summary>
+/// <remarks>
+/// <para>
+/// States: <b>untouched</b> (handed out, nobody has read its bytes),
+/// <b>in use</b> (a consumer read <see cref="FramePayload.Memory"/>),
+/// <b>copied</b> (the reader copied an untouched view out and gave its ring
+/// bytes back), <b>released</b>.
+/// </para>
+/// <para>
+/// A view that is never consumed (a response queued for a call nobody reads
+/// any more, a stream that was reset) used to keep the hold, and with it the
+/// shared read index of the whole connection, forever (finding
+/// lifetimes-06). The reader copies untouched views out when it has waited
+/// <see cref="ShmRing.ZcIdleDetachAfter"/> for data with a hold active: the
+/// copy is taken while the hold still protects the bytes, and the state CAS
+/// decides between the reader and a consumer that starts at the same moment.
+/// A consumer that already started keeps the view; it releases it when done.
+/// </para>
+/// <para>
+/// Every view counts toward <see cref="ShmRing.OutstandingZcViews"/> until it
+/// is copied or released; the segment is unmapped only after that reaches
+/// zero (finding lifetimes-03).
+/// </para>
+/// </remarks>
+internal sealed class ZcView
+{
+    private const int Untouched = 0;
+    private const int InUse = 1;
+    private const int Copied = 2;
+    private const int Released = 3;
+
+    private readonly ShmRing _ring;
+    private readonly ReadOnlyMemory<byte> _view;
+    private byte[]? _copy;
+    private int _state;
+
+    internal ZcView(ShmRing ring, ReadOnlyMemory<byte> view, int reservedBytes, ulong anchor)
+    {
+        _ring = ring;
+        _view = view;
+        ReservedBytes = reservedBytes;
+        Anchor = anchor;
+    }
+
+    internal int ReservedBytes { get; }
+
+    /// <summary>The hold this view belongs to.</summary>
+    internal ulong Anchor { get; }
+
+    internal bool IsUntouched => Volatile.Read(ref _state) == Untouched;
+
+    /// <summary>The view's bytes, marking it in use on first access.</summary>
+    internal ReadOnlyMemory<byte> Claim()
+    {
+        var state = Volatile.Read(ref _state);
+        if (state == Untouched)
         {
-            // Decrement the per-ring speculative byte count first. This is
-            // an atomic operation; the value returned is the post-decrement
-            // count.
-            //
-            // EndZcReservation must fire EXACTLY ONCE per chain anchor —
-            // once <c>SpeculativeReservedBytes</c> hits 0 AND the codec
-            // has already closed the chain (<c>!IsChainOpen</c>). Two
-            // possibilities at the moment we fire:
-            //
-            //   - Single-frame ZC (no chain opened): <c>IsChainOpen</c> is
-            //     false at all times; we always EndZc when the only frame's
-            //     bytes are released.
-            //   - Multi-frame chain ZC: codec opened the chain on the first
-            //     frame (<c>IsChainOpen=true</c>), closes it on the final
-            //     frame's emit. Consumer Releases fire in arbitrary order.
-            //     Without the <c>!IsChainOpen</c> gate, the FIRST Release
-            //     would tear down the anchor (clearing <c>_zcActive</c>),
-            //     stranding the still-in-flight chain frames whose data
-            //     would be overwritten by the cross-process writer.
-            //
-            // The <c>(remaining == 0 &amp;&amp; !IsChainOpen)</c> condition
-            // is checked atomically per Release; only one Release will see
-            // both true (the last one chronologically that is also after
-            // codec's CloseZcChain).
-            var remaining = Interlocked.Add(
-                ref _speculativeRing.SpeculativeReservedBytes, -_speculativeBytes);
-            if (remaining == 0 && !_speculativeRing.IsChainOpen)
+            state = Interlocked.CompareExchange(ref _state, InUse, Untouched);
+            if (state == Untouched)
             {
-                _speculativeRing.EndZcReservation();
+                return _view;
             }
         }
+        return state switch
+        {
+            InUse => _view,
+            Copied when _copy is { } copy => copy.AsMemory(0, _view.Length),
+            _ => _view, // after Release: as before, a stale view (a caller bug)
+        };
+    }
+
+    internal void Release()
+    {
+        switch (Interlocked.Exchange(ref _state, Released))
+        {
+            case Untouched:
+            case InUse:
+                _ring.ReleaseZcView(this);
+                break;
+            case Copied:
+                var copy = _copy;
+                _copy = null;
+                if (copy != null)
+                {
+                    ArrayPool<byte>.Shared.Return(copy);
+                }
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Copies an untouched view out of the ring and gives its ring bytes back.
+    /// Called by the reader thread (or the disposer after the reader exited)
+    /// while the hold still protects the bytes.
+    /// </summary>
+    internal bool TryDetach()
+    {
+        if (Volatile.Read(ref _state) != Untouched)
+        {
+            return false;
+        }
+        var copy = ArrayPool<byte>.Shared.Rent(Math.Max(1, _view.Length));
+        _view.Span.CopyTo(copy);
+        _copy = copy;
+        if (Interlocked.CompareExchange(ref _state, Copied, Untouched) != Untouched)
+        {
+            _copy = null;
+            ArrayPool<byte>.Shared.Return(copy);
+            return false;
+        }
+        _ring.ReleaseZcView(this);
+        return true;
     }
 }

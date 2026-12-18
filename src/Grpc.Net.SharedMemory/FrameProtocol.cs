@@ -204,58 +204,49 @@ public static class FrameProtocol
         if (data.Length <= maxFramePayload)
         {
             // Flush pending Ping/Pong control frames before the message
-            // write so keepalive stays responsive, then reserve per-stream
-            // H2 send quota for the chunk (blocks if peer has not yet
-            // granted enough WINDOW_UPDATE credit). gRFC SHM v3.4+ FC.
+            // write so keepalive stays responsive. With flow control, take the
+            // single-frame path only if the whole message's credit is there
+            // now; otherwise send it in frames sized to the credit granted
+            // (below) rather than wait for credit that may never come.
             preChunkDrain?.Invoke();
-            fairStream?.ReserveSendQuotaOrBlock(data.Length, preChunkDrain, cancellationToken);
-            // Refund quota if WriteFrame throws: we have debited but the
-            // bytes never reached the peer, so no future WU will arrive
-            // to refund and the stream would stall on the next send.
-            // Round-10 DEFER-1: refund BOTH stream + conn (the
-            // ReserveSendQuotaOrBlock above now debits both).
-            try
+            if (fairStream == null || fairStream.TryReserveSendQuotaWithConn(data.Length))
             {
-                var header = new FrameHeader(FrameType.Message, streamId, (uint)data.Length, flags);
-                WriteFrame(ring, header, data, cancellationToken);
+                // Refund quota if WriteFrame throws: we have debited but the
+                // bytes never reached the peer, so no future WU will arrive
+                // to refund and the stream would stall on the next send.
+                try
+                {
+                    var header = new FrameHeader(FrameType.Message, streamId, (uint)data.Length, flags);
+                    WriteFrame(ring, header, data, cancellationToken);
+                }
+                catch
+                {
+                    fairStream?.RefundSendQuotaWithConn(data.Length);
+                    throw;
+                }
+                return;
             }
-            catch
-            {
-                fairStream?.RefundSendQuotaWithConn(data.Length);
-                throw;
-            }
-            return;
         }
 
         var remaining = data;
         while (remaining.Length > 0)
         {
-            var chunkSize = Math.Min(maxFramePayload, remaining.Length);
+            // Flush pending Ping/Pong control frames before each chunk for
+            // keepalive responsiveness, then reserve credit for this chunk:
+            // as much as is available, up to the frame size (blocks only
+            // while there is none). gRFC SHM v3.4+ FC; RFC 9113 6.9.1.
+            var want = Math.Min(maxFramePayload, remaining.Length);
+            preChunkDrain?.Invoke();
+            var chunkSize = fairStream?.ReserveSendQuotaUpToOrBlock(want, preChunkDrain, cancellationToken) ?? want;
             var chunk = remaining[..chunkSize];
             remaining = remaining[chunkSize..];
 
-            byte chunkFlags;
-            if (remaining.Length > 0)
-            {
-                chunkFlags = MessageFlags.More;
-            }
-            else
-            {
-                chunkFlags = flags;
-            }
+            var chunkFlags = remaining.Length > 0 ? MessageFlags.More : flags;
 
-            // Flush pending Ping/Pong control frames before each chunk
-            // for keepalive responsiveness, then reserve per-stream H2
-            // send quota for this chunk (blocks until peer grants enough
-            // WINDOW_UPDATE credit). gRFC SHM v3.4+ FC.
-            preChunkDrain?.Invoke();
-            fairStream?.ReserveSendQuotaOrBlock(chunkSize, preChunkDrain, cancellationToken);
             // Refund quota if WriteFrame throws mid-chunk: we have debited
             // chunkSize bytes but the peer never received them, so no WU
             // will ever refund this credit. Prior chunks in this loop are
             // already on the wire and will be acked by peer WU as normal.
-            // Round-10 DEFER-1: refund BOTH stream + conn (the
-            // ReserveSendQuotaOrBlock above now debits both).
             try
             {
                 var header = new FrameHeader(FrameType.Message, streamId, (uint)chunkSize, chunkFlags);

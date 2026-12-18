@@ -683,6 +683,67 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// Reserves up to <paramref name="max"/> bytes of send credit, as much as
+    /// both the stream and the connection window allow right now, and returns
+    /// how much it got (0 if either window is empty). A sender sizes its next
+    /// frame to the grant (RFC 9113 6.9.1): waiting for a whole message or
+    /// frame of credit could wait forever, because a receiver may withhold up
+    /// to a quarter of its window from WINDOW_UPDATE indefinitely (finding
+    /// ordering-flow-02).
+    /// </summary>
+    internal int TryReserveSendQuotaUpTo(int max)
+    {
+        if (max <= 0) return 0;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var available = (long)Volatile.Read(ref _sendQuota);
+            var conn = _connection.ConnSendQuota;
+            if (conn < available) available = conn;
+            if (available <= 0) return 0;
+            var n = (int)Math.Min(max, available);
+            if (TryReserveSendQuotaWithConn(n)) return n;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// As <see cref="ReserveSendQuotaOrBlock"/>, but waits only until some
+    /// credit is available and reserves up to <paramref name="max"/> bytes of
+    /// it; returns the amount reserved (at least 1).
+    /// </summary>
+    internal int ReserveSendQuotaUpToOrBlock(int max, Action? drainBeforeWait, CancellationToken cancellationToken)
+    {
+        if (max <= 0) return 0;
+        var granted = TryReserveSendQuotaUpTo(max);
+        while (granted == 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfConnectionLost();
+            ThrowIfDisposed();
+            if (_cancelled)
+            {
+                throw new OperationCanceledException("Stream cancelled by peer (CANCEL frame received).");
+            }
+            // Same missed-wake protocol as ReserveSendQuotaOrBlock.
+            _sendQuotaWake.Reset();
+            granted = TryReserveSendQuotaUpTo(max);
+            if (granted != 0) break;
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_cancelled)
+            {
+                throw new OperationCanceledException("Stream cancelled by peer (CANCEL frame received).");
+            }
+            drainBeforeWait?.Invoke();
+            System.Diagnostics.Debug.Assert(
+                !ShmReaderThreadContext.IsOnReaderThread,
+                "ReserveSendQuotaUpToOrBlock would block on the SHM reader thread.");
+            _sendQuotaWake.Wait(cancellationToken);
+        }
+        return granted;
+    }
+
+    /// <summary>
     /// Round-10 DEFER-1 fix: refunds <paramref name="n"/> bytes to BOTH
     /// the per-stream window and the connection window. Used by every
     /// DATA write site's catch/rollback path, mirroring the
@@ -2214,7 +2275,7 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
                     break;
 
                 case FrameType.HalfClose:
-                    _halfCloseReceived = true;
+                    OnRemoteEndStream();
                     if (_inboundFrames.Writer.TryWrite(frame))
                     {
                         ownsFrame = false;
@@ -2228,6 +2289,17 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
 
                 case FrameType.Trailers:
                     _halfCloseReceived = true;
+                    // Auto-remove from connection to prevent accumulation when
+                    // callers don't dispose the stream (e.g., undisposed AsyncUnaryCall).
+                    // No more frames will arrive after TRAILERS. Free the
+                    // stream's slot BEFORE delivering the trailers: the
+                    // consumer's continuation may run inline right here (striped
+                    // streams allow synchronous continuations) and start its
+                    // next call, which found the slot still taken, queued for
+                    // it and was woken on the thread pool a moment later - at a
+                    // concurrency equal to the stream limit, most calls
+                    // (D9: multiplexed c100).
+                    _connection.RemoveStream(StreamId);
                     if (_inboundFrames.Writer.TryWrite(frame))
                     {
                         ownsFrame = false;
@@ -2238,13 +2310,13 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
                         ownsFrame = false;
                     }
                     _inboundFrames.Writer.TryComplete();
-                    // Auto-remove from connection to prevent accumulation when
-                    // callers don't dispose the stream (e.g., undisposed AsyncUnaryCall).
-                    // No more frames will arrive after TRAILERS.
-                    _connection.RemoveStream(StreamId);
                     break;
 
                 default:
+                    if (frame.Type == FrameType.Message && (frame.Flags & MessageFlags.EndStream) != 0)
+                    {
+                        OnRemoteEndStream();
+                    }
                     if (_inboundFrames.Writer.TryWrite(frame))
                     {
                         ownsFrame = false;
@@ -2298,7 +2370,7 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
     /// <summary>Marks half-close as received from the remote side.</summary>
     internal void MarkHalfCloseReceived()
     {
-        _halfCloseReceived = true;
+        OnRemoteEndStream();
     }
 
     /// <summary>Sets trailers from a Trailers frame.</summary>
@@ -2606,9 +2678,39 @@ public sealed class ShmGrpcStream : IDisposable, IAsyncDisposable
     /// </summary>
     private void ReleaseSlotBeforeTrailers()
     {
-        if (!IsClientStream && _halfCloseReceived)
+        if (IsClientStream)
+        {
+            return;
+        }
+        // Full fence, then read: pairs with OnRemoteEndStream so that
+        // whichever END_STREAM comes second frees the slot.
+        Interlocked.Exchange(ref _endStreamSent, 1);
+        if (_halfCloseReceived)
         {
             _connection.ReleaseStreamSlot(this);
+        }
+    }
+
+    private int _endStreamSent;
+
+    /// <summary>
+    /// The peer's END_STREAM arrived: an empty DATA+END_STREAM (HALFCLOSE) or
+    /// a message carrying END_STREAM. A server stream that already sent its
+    /// trailers is now closed (RFC 7540 5.1.2) and frees its slot here; it
+    /// used to stay counted until the handler disposed it, so the client,
+    /// which frees its slot on reading the trailers, could open a stream the
+    /// server refused (finding ordering-flow-03).
+    /// </summary>
+    private void OnRemoteEndStream()
+    {
+        _halfCloseReceived = true;
+        if (!IsClientStream)
+        {
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _endStreamSent) != 0)
+            {
+                _connection.ReleaseStreamSlot(this);
+            }
         }
     }
 

@@ -148,6 +148,7 @@ public sealed partial class Segment : IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _headerWaitSync = new();
     private int _disposed;
+    private readonly bool _isControl;
     private int _headerWaitCount;
     private FileStream? _lockFileStream;
 #if LINUX
@@ -199,6 +200,7 @@ public sealed partial class Segment : IDisposable
         ulong ringACapacity,
         ulong ringBOffset,
         ulong ringBCapacity,
+        bool isControl,
 #if LINUX
         Synchronization.LinuxDataSegWaker? eventfdWaker = null,
         Synchronization.LinuxFdPassServer? fdPassServer = null)
@@ -214,6 +216,7 @@ public sealed partial class Segment : IDisposable
         _memoryManager = memoryManager;
         _memory = memoryManager.Memory;
         _isServer = isServer;
+        _isControl = isControl;
         Size = memoryManager.Length;
 #if LINUX
         _eventfdWaker = eventfdWaker;
@@ -254,9 +257,15 @@ public sealed partial class Segment : IDisposable
             syncB = null;
         }
 
-        // Create ring buffers operating directly on mapped memory (zero-copy)
-        // isOwner=isServer so only the server sets Closed flag in shared memory
-        RingA = new ShmRing(_memory, (int)ringAOffset, ringACapacity, syncA, isOwner: isServer);
+        // Create ring buffers operating directly on mapped memory (zero-copy).
+        // isOwner: who sets the ring's shared Closed flag on dispose. The
+        // producer closes its ring (gRFC G3: "a producer's ring Closed means
+        // no more bytes will be published in that direction"): in a data
+        // segment the client produces Ring A and the server Ring B. The
+        // server also closes Ring A, as it always did. In a control segment
+        // only the listener does: Ring A is shared by every dialer, and one
+        // dialer closing it would shut the endpoint.
+        RingA = new ShmRing(_memory, (int)ringAOffset, ringACapacity, syncA, isOwner: isServer || !isControl);
         RingB = new ShmRing(_memory, (int)ringBOffset, ringBCapacity, syncB, isOwner: isServer);
     }
 
@@ -270,6 +279,16 @@ public sealed partial class Segment : IDisposable
     /// <param name="maxStreams">Maximum concurrent streams.</param>
     /// <returns>The created segment.</returns>
     public static Segment Create(string name, ulong ringCapacity = 64 * 1024 * 1024, uint maxStreams = 100)
+        => Create(name, ringCapacity, maxStreams, isControl: false);
+
+    /// <summary>
+    /// As <see cref="Create(string, ulong, uint)"/>. A control segment
+    /// (<paramref name="isControl"/>) never uses the eventfd wake: gRFC G3
+    /// "On Linux a control segment uses the shared-word futex path and
+    /// exchanges no eventfds" (findings linux-paths-01,
+    /// conformance-control-segment-eventfd).
+    /// </summary>
+    internal static Segment Create(string name, ulong ringCapacity, uint maxStreams, bool isControl)
     {
         if (string.IsNullOrEmpty(name))
         {
@@ -303,7 +322,7 @@ public sealed partial class Segment : IDisposable
         // ring pages back to disk. A sparse file reads as zeros without
         // allocating; the temporary attribute keeps dirty pages in memory.
         // Peers still map the same path (gRFC G3 "file-backed mapping").
-        using (var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+        using (var fs = new FileStream(filePath, OwnerOnly(FileMode.CreateNew, FileShare.ReadWrite)))
         {
 #if WINDOWS
             MakeSparse(fs);
@@ -397,7 +416,7 @@ public sealed partial class Segment : IDisposable
         // Unix-domain socket served by LinuxFdPassServer.
         Synchronization.LinuxDataSegWaker? creatorWaker = null;
         Synchronization.LinuxFdPassServer? fdPassServer = null;
-        if (EventfdWakeEnabled)
+        if (EventfdWakeEnabled && !isControl)
         {
             try
             {
@@ -427,11 +446,11 @@ public sealed partial class Segment : IDisposable
         }
 
         return new Segment(name, filePath, mappedFile, accessor, memoryManager, true,
-            ringAOffset, ringCapacity, ringBOffset, ringCapacity,
+            ringAOffset, ringCapacity, ringBOffset, ringCapacity, isControl,
             eventfdWaker: creatorWaker, fdPassServer: fdPassServer);
 #else
         return new Segment(name, filePath, mappedFile, accessor, memoryManager, true,
-            ringAOffset, ringCapacity, ringBOffset, ringCapacity);
+            ringAOffset, ringCapacity, ringBOffset, ringCapacity, isControl);
 #endif
     }
 
@@ -442,7 +461,16 @@ public sealed partial class Segment : IDisposable
     /// </summary>
     /// <param name="name">The segment name.</param>
     /// <returns>The opened segment.</returns>
-    public static Segment Open(string name)
+    public static Segment Open(string name) => Open(name, isControl: false, setupDeadline: null);
+
+    /// <summary>
+    /// As <see cref="Open(string)"/>. A control segment never uses the
+    /// eventfd wake. For a data segment, a failed eventfd handoff is retried
+    /// until <paramref name="setupDeadline"/> (the caller's remaining setup
+    /// budget; gRFC G3 "MUST retry a transient failure within its remaining
+    /// setup budget"), instead of silently falling back to futex.
+    /// </summary>
+    internal static Segment Open(string name, bool isControl, DateTime? setupDeadline)
     {
         if (string.IsNullOrEmpty(name))
         {
@@ -485,9 +513,15 @@ public sealed partial class Segment : IDisposable
                     filePath, ex);
             }
 
-            // Validate minimum size
+            // Validate minimum size. A file still being created (CreateNew
+            // done, SetLength not yet) is "not there yet", like a zero header.
             if (backingFileLength < ShmConstants.SegmentHeaderSize)
             {
+                if (backingFileLength == 0)
+                {
+                    throw new FileNotFoundException(
+                        $"Segment '{name}' exists but has not been sized yet (likely starting server)", filePath);
+                }
                 throw new InvalidDataException($"Segment file too small: {backingFileLength} bytes");
             }
         }
@@ -584,7 +618,7 @@ public sealed partial class Segment : IDisposable
             throw;
         }
 
-        return CreateOpenedSegment(name, filePath, mappedFile, accessor, memoryManager, header);
+        return CreateOpenedSegment(name, filePath, mappedFile, accessor, memoryManager, header, isControl, setupDeadline);
     }
 
 #if LINUX
@@ -594,19 +628,32 @@ public sealed partial class Segment : IDisposable
         MemoryMappedFile mappedFile,
         MemoryMappedViewAccessor accessor,
         MappedMemoryManager memoryManager,
-        SegmentHeader header)
+        SegmentHeader header,
+        bool isControl,
+        DateTime? setupDeadline)
     {
+        if (isControl)
+        {
+            // Control segments use the futex path only and publish no
+            // OpenerWakeReady (it is zero in a control segment).
+            return new Segment(name, filePath, mappedFile, accessor, memoryManager, false,
+                header.RingAOffset, header.RingACapacity, header.RingBOffset, header.RingBCapacity, isControl: true,
+                eventfdWaker: null, fdPassServer: null);
+        }
+
         // Phase 2 eventfd wake: try the same-process stash first
         // (zero-syscall fast path); on miss, attempt cross-process
-        // SCM_RIGHTS handoff. On any failure leave the waker null so
-        // the rings fall back to futex.
+        // SCM_RIGHTS handoff, retried within the setup budget. Only a
+        // creator without the socket (eventfd disabled there) selects the
+        // futex path.
         Synchronization.LinuxDataSegWaker? openerWaker = null;
         if (EventfdWakeEnabled)
         {
             openerWaker = Synchronization.EventfdRegistry.TryClaimOpener(name);
             if (openerWaker == null)
             {
-                var fds = Synchronization.LinuxFdPassClient.TryReceive(filePath);
+                var fds = Synchronization.LinuxFdPassClient.TryReceive(filePath,
+                    setupDeadline ?? DateTime.UtcNow + TimeSpan.FromSeconds(5));
                 if (fds != null && fds.Length == 2)
                 {
                     // fds[0] = creator's recv (our peer); fds[1] = our recv.
@@ -624,7 +671,7 @@ public sealed partial class Segment : IDisposable
         WriteOpenerWakeReady(memoryManager, openerWaker != null);
 
         return new Segment(name, filePath, mappedFile, accessor, memoryManager, false,
-            header.RingAOffset, header.RingACapacity, header.RingBOffset, header.RingBCapacity,
+            header.RingAOffset, header.RingACapacity, header.RingBOffset, header.RingBCapacity, isControl: false,
             eventfdWaker: openerWaker, fdPassServer: null);
     }
 #else
@@ -634,10 +681,13 @@ public sealed partial class Segment : IDisposable
         MemoryMappedFile mappedFile,
         MemoryMappedViewAccessor accessor,
         MappedMemoryManager memoryManager,
-        SegmentHeader header)
+        SegmentHeader header,
+        bool isControl,
+        DateTime? setupDeadline)
     {
+        _ = setupDeadline;
         return new Segment(name, filePath, mappedFile, accessor, memoryManager, false,
-            header.RingAOffset, header.RingACapacity, header.RingBOffset, header.RingBCapacity);
+            header.RingAOffset, header.RingACapacity, header.RingBOffset, header.RingBCapacity, isControl);
     }
 #endif
 
@@ -724,9 +774,27 @@ public sealed partial class Segment : IDisposable
     /// same-process openers claim the peer fd from
     /// <see cref="Synchronization.EventfdRegistry"/>.
     /// </summary>
+    /// <remarks>
+    /// On by default on Linux (gRFC G3: eventfds are the Linux mechanism,
+    /// the futex path the fallback; Go defaults to them too).
+    /// <c>SHM_EVENTFD_WAKE=0</c> selects the futex fallback.
+    /// </remarks>
     internal static bool EventfdWakeEnabled =>
         OperatingSystem.IsLinux()
-        && string.Equals(Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE"), "1", StringComparison.Ordinal);
+        && !string.Equals(Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE"), "0", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The wake mechanism this segment's rings use: <c>"eventfd"</c>,
+    /// <c>"futex"</c> or <c>"windows-named-event"</c> (gRFC G3: "A binding
+    /// SHOULD report which mechanism a connection selected"). Stable once the
+    /// connection is set up (after <see cref="FinalizeDataSegWaker"/>).
+    /// </summary>
+    internal string WakeMechanism =>
+        OperatingSystem.IsWindows() ? "windows-named-event"
+#if LINUX
+        : _eventfdWaker != null ? "eventfd"
+#endif
+        : "futex";
 
 #if LINUX
     /// <summary>
@@ -988,13 +1056,18 @@ public sealed partial class Segment : IDisposable
         {
             if (OperatingSystem.IsWindows())
             {
-                await Task.Run(() => WaitHeaderFlagWindows(offset, linkedCts.Token), linkedCts.Token).ConfigureAwait(false);
+                // A dedicated thread, not a pool thread: a pending accept could
+                // otherwise hold pool threads the client's setup needs
+                // (finding linux-paths-02).
+                await Task.Factory.StartNew(() => WaitHeaderFlagWindows(offset, linkedCts.Token), linkedCts.Token,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
                 return;
             }
 
             if (OperatingSystem.IsLinux())
             {
-                await Task.Run(() => WaitHeaderFlagLinux(offset, linkedCts.Token), linkedCts.Token).ConfigureAwait(false);
+                await Task.Factory.StartNew(() => WaitHeaderFlagLinux(offset, linkedCts.Token), linkedCts.Token,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
                 return;
             }
 
@@ -1271,8 +1344,7 @@ public sealed partial class Segment : IDisposable
         FileStream ownerStream;
         try
         {
-            ownerStream = new FileStream(
-                controlPath + ".owner", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            ownerStream = new FileStream(controlPath + ".owner", OwnerOnly(FileMode.OpenOrCreate, FileShare.None));
         }
         catch (IOException)
         {
@@ -1283,25 +1355,23 @@ public sealed partial class Segment : IDisposable
 
         TryRemoveSegment(ctlName);
 
-        Segment segment;
+        Segment? segment = null;
         try
         {
-            segment = Create(ctlName, ShmConstants.MinRingCapacity, 0);
+            segment = Create(ctlName, ShmConstants.MinRingCapacity, 0, isControl: true);
 
             // The listener creates the exchange lock file with its control
-            // segment (restricted like the segment) and removes it at shutdown,
-            // but never holds the lock itself.
-            var lockPath = Synchronization.ControlExchangeLock.PathFor(controlPath);
-            using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
-            {
-            }
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
+            // segment (mode 0600, like the segment) and removes it at
+            // shutdown, but never holds the lock itself. Raw open(2) on
+            // Linux: a .NET FileStream would take flock(LOCK_SH) on it and
+            // fail while a client holds the exchange lock (finding
+            // linux-paths-05).
+            Synchronization.ControlExchangeLock.CreateFile(
+                Synchronization.ControlExchangeLock.PathFor(controlPath));
         }
         catch
         {
+            segment?.Dispose();
             ReleaseOwner(ownerStream);
             throw;
         }
@@ -1347,7 +1417,23 @@ public sealed partial class Segment : IDisposable
     public static Segment OpenControlSegment(string baseName)
     {
         var ctlName = baseName + ShmConstants.ControlSegmentSuffix;
-        return Open(ctlName);
+        return Open(ctlName, isControl: true, setupDeadline: null);
+    }
+
+    /// <summary>
+    /// File options for SHM files: created with mode 0600 on Unix, atomically
+    /// (gRFC G3: mappings and lock resources "SHOULD" be created 0600; they
+    /// were 0666 &amp; ~umask, readable by any local user: finding
+    /// linux-paths-06).
+    /// </summary>
+    private static FileStreamOptions OwnerOnly(FileMode mode, FileShare share)
+    {
+        var options = new FileStreamOptions { Mode = mode, Access = FileAccess.ReadWrite, Share = share };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        return options;
     }
 
     /// <summary>
@@ -1377,11 +1463,50 @@ public sealed partial class Segment : IDisposable
 
         RingA.Dispose();
         RingB.Dispose();
-        _memoryManager.Dispose();
-        ReleaseView();
-        _mappedFile.Dispose();
-        _disposeCts.Dispose();
-        // Intentionally do NOT delete the backing file
+        WhenZcViewsReleased(() =>
+        {
+            _memoryManager.Dispose();
+            ReleaseView();
+            _mappedFile.Dispose();
+            _disposeCts.Dispose();
+            // Intentionally do NOT delete the backing file
+        });
+    }
+
+    /// <summary>
+    /// Runs <paramref name="unmap"/> once no zero-copy view of either ring is
+    /// outstanding: now, or on the thread that releases the last one. A
+    /// consumer may still be parsing a view when its connection is disposed
+    /// (finding lifetimes-03); unmapping under it faulted the process.
+    /// </summary>
+    /// <summary>
+    /// Sets the data segment's Closed flag (release store) and wakes every
+    /// waiter on both rings. A control segment is never closed by a dialer.
+    /// </summary>
+    private void PublishSegmentClosed()
+    {
+        if (_isControl && !_isServer)
+        {
+            return;
+        }
+        ref var closed = ref System.Runtime.InteropServices.MemoryMarshal.AsRef<uint>(_memory.Span.Slice(0x48, sizeof(uint)));
+        Volatile.Write(ref closed, 1u);
+        RingA.WakeAllWaiters();
+        RingB.WakeAllWaiters();
+    }
+
+    private void WhenZcViewsReleased(Action unmap)
+    {
+        var pending = 2;
+        void OneRingDrained()
+        {
+            if (Interlocked.Decrement(ref pending) == 0)
+            {
+                unmap();
+            }
+        }
+        RingA.WhenZcViewsReleased(OneRingDrained);
+        RingB.WhenZcViewsReleased(OneRingDrained);
     }
 
     public void Dispose()
@@ -1390,6 +1515,14 @@ public sealed partial class Segment : IDisposable
 
         CancelAndWaitForHeaderWaiters();
 
+        // gRFC G3 shutdown order (GOAWAY was sent by the connection): ring
+        // Closed by each ring's producer, then segment Closed, each followed
+        // by a wake. The .NET client used to publish neither, so a server saw
+        // a disposed client only at its next CONNECT's purge (finding
+        // close-failure-client-never-publishes-closed).
+        RingA.Close();
+        RingB.Close();
+        PublishSegmentClosed();
         RingA.Dispose();
         RingB.Dispose();
 
@@ -1415,6 +1548,11 @@ public sealed partial class Segment : IDisposable
         }
 #endif
 
+        WhenZcViewsReleased(UnmapAndRemoveFiles);
+    }
+
+    private void UnmapAndRemoveFiles()
+    {
         _memoryManager.Dispose();
         ReleaseView();
         _mappedFile.Dispose();
