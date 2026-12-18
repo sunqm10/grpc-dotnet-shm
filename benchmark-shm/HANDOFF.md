@@ -1,18 +1,109 @@
-# Handoff — gRFC G3 benchmarks, .NET, round 3
+# Handoff — gRFC G3 benchmarks, .NET, round 4 (freeze)
 
-Review guide for the round-3 brief: transport defects D1-D8, harness items
-H1-H5. Round 2's guide (C1-C7, M1-M4) is in git history (`85c8c51f`).
-Results and their report: [`results/README.md`](results/README.md); the
-Windows data there is a **preview** measured at `f8db88f2`, to be re-measured
-on the final commit together with Linux.
+Review guide for the round-4 brief (N1-N12), the last round before the final
+Linux measurement. Round 3's guide (D1-D8, H1-H5) follows below unchanged.
+Results and their report: [`results/README.md`](results/README.md) (the
+Windows data there is a preview of `f8db88f2`; only Linux is cited).
 
-**Close-out (after review):** zero-length messages fixed; the ring's
-pre-wait spin is off by default (`SHM_FUTEX_SPIN_ITERATIONS` unset = 0 on
-Linux); the `nospin` preset became `spin` (the old adaptive spin, for
-comparison). The branch HEADs after this are the commits for the final
-Windows + Linux measurement; no code changes after them.
+## Round 4
 
-## Branches (no PR opened)
+Every transport defect has a test that fails on the code before its fix; the
+failures were run and are quoted. `src/` and `test/` are byte-identical on
+both branches.
+
+| Item | Finding(s) | Fix | Test (before -> after) |
+|---|---|---|---|
+| N1 | lifetimes-01/02/06, chainzc-anchor-leak-on-local-reset | Zero-copy publication rewritten: reader-local committed index; a hold is identified by its anchor and ended by CAS (late/duplicate ends are no-ops); publish `min(committed, hold base)`. Views nobody has read are copied out by the reader after 5 ms idle with a hold active (an abandoned response no longer pins the ring); the reader thread no longer touches message memory; a chain of a stream gone locally is dropped; the server streaming reader releases its request right after parsing. | `ZeroCopyLifetimeTests` (9): before, ReadIdx 1000 vs 1300 (x2), 753 KB of a 1 MiB ring lost after 3,000 messages, writer wedged (x2) |
+| N2 | lifetimes-03, close-failure-zc-use-after-unmap | Segment unmapped only when no view is outstanding; ends of holds are no-ops after close | `SegmentDispose_WaitsForViewsInUse`: before, ObjectDisposedException |
+| N3 | ordering-flow-03 | Server frees the slot when the client's END_STREAM arrives after its trailers or on the last message; a REFUSED retry queues at the front; the client frees its slot before delivering trailers | `StreamLimitTests` +3: before, 2 timed out (slot never freed) |
+| N4 | linux-paths-01/02/04, conformance-control-segment-eventfd | eventfd is the Linux default (`SHM_EVENTFD_WAKE=0` = futex); control segments never use it; nonblocking eventfds, poll before read; fd handoff retried within the dial budget; fd-pass reply on its accept thread; readiness waits on dedicated threads; `ShmConnection.WakeMechanism`. **Lost wake** on the shared per-side eventfd (found via Go's gate): one poller per side, every drain broadcast. | `CrossProcessTests` (server in a child process: wake mechanism both ends, zero-length, shutdown, stream limit, small-window FC, control segment, 0600, lock file); `SharedWake_...NoLostWake`: before, a call stalled; `Eventfds_AreNonblocking...` |
+| N5 | lifetimes-05, drain-dispose-on-reader-leaks-segment, client-never-publishes-closed | Dispose on the reader thread unmaps when the reader exits; drained pooled connection disposed off-thread; client publishes ring Closed then segment Closed; server completes its accept loop on peer loss | `ConnectionShutdownTests` +2: before, both failed |
+| N6 | ordering-flow-01 | Every message parks behind its stream's deferred frames; a server stream disposed after fire-and-forget sends keeps its window (WINDOW_UPDATEs routed to it) until its trailers are written; a reset stream's parked frames are dropped | `SmallWindow_ServerStreamHandlerReturnsEarly`: before, "status OK after 131 of 200 messages" |
+| N7 | ordering-flow-02 | Every send reserves min(frame, available credit) and sizes the frame to it | `SmallWindow_SmallThenLargeMessage`: before, hung |
+| N8 | linux-paths-05/06 | Segment, control, .owner, .lock created 0600; listener creates .lock with raw open(2) | `SegmentFiles_AreOwnerOnly`, `ListenerStarts_WhileADialerHoldsTheExchangeLock` |
+| new | (gate) | Listener dispose racing the first accept threw ThreadStateException | `ListenerDispose_RacingTheFirstAccept`: before, 3 of 3 failed |
+| D9 | dotnet-ready-mux-c100-gap | ReceiveStriper off by default (see below) | ringbench A/B (below); suites pass with it off |
+| test | (gate) | The scenario runner swept every `fcprofile_*` segment after a "dial" child, deleting another process's freshly accepted data segment | `ConcurrentDials_FromSeveralProcesses` (1 failure in the first gate, 0 of 15 reruns; cause found by reading the runner) |
+
+Harness (N9/N10, with Go's field names): host quiescence (`steal_pct`
+excluded from `system_cpu_percent`, `blocks[]` idle baseline, per-rep
+`other_busy_cores` and `flags`, anchor cell and drift, `host_kind`,
+`--host-note`), `wake {configured, observed}` read back per rep (an eventfd
+preset fails a rep that fell back), per-process thread counts, refused
+streams, `rps`, `repetitions_detail`, `throughput_unit`, `ring_lag_bytes`
+after each window, official `max_frame` honours `SHM_FAIR_MAX_FRAME`,
+absolute `--dotnet`, non-zero exit on unknown toolchain or empty blocks,
+Kestrel UDS accept backlog 4096 (c1000 clients could not connect). Presets:
+`default` (Linux eventfd), `futex`, `spin` (futex + adaptive spin), `frame16k`.
+
+Decisions recorded: D2 the equal arm caps both transports at 100 streams per
+connection (.NET already did); D3 eventfd default; D5 runtime 10.0.16 (no
+10.0.x release contains dotnet/aspnetcore#70100 yet; the UDS default-arm
+large-unary stalls stay, recorded as skipped repetitions); D6(b) per-connection
+threads unchanged and recorded per process; D10 only Linux is cited; D11 the
+server stacks differ (ShmGrpcServer vs Kestrel) and are documented, not
+changed.
+
+D9 (multiplexed unary 1 B c100 2-3x slower than UDS): profiled per thread on
+Linux (WSL2). The client's frame-reader thread ran at ~90 % CPU because every
+received frame woke one of four ReceiveStriper threads. The striper is now
+off by default (`SHM_RECEIVE_STRIPER=1` restores it); consumers continue on
+the thread pool. ringbench p50, striper on -> off (UDS): multiplexed unary
+1 B c100 2.6-3.6 ms -> 0.9-1.1 ms (1.4-1.6 ms), c1000 24.4 -> 14.5 ms; it
+also removes 4 threads per connection (clients c1000: ~6,200-7,200 -> ~2,200-
+3,200 threads per process). One cell got worse: multiplexed streaming 64 KiB
+c100, 3.1 -> 3.9 ms on WSL2 (and 2.4 -> 2.9 ms on a noisy Windows box). The
+official harness agrees (equal arm, 3 s warmup, 10 s x 2, frozen code): c100
+SHM 0.89 ms (eventfd) / 0.96 ms (futex) vs UDS 1.81 / 1.40 ms; c10 SHM 0.59 /
+0.65 ms vs UDS 0.69 / 0.65 ms.
+
+### Gate (N11), WSL2, SDK 10.0.405 / runtime 10.0.16, on the frozen code
+
+| Check | Result |
+|---|---|
+| `dotnet test` (eventfd, the default) | 493 passed, 0 failed |
+| `dotnet test` (`SHM_EVENTFD_WAKE=0`, futex) | 493 passed, 0 failed |
+| Windows `dotnet test` | 691 passed, 0 failed |
+| c100/c1000 pre-flight, ringbench + official, eventfd and futex | every cell runs (only the 4 multiplexed-streaming-c1000 cells the contract excludes are skipped); every SHM rep observed its configured mechanism; `ring_lag_bytes` 0 everywhere |
+| `--smoke`, presets default / futex / spin / frame16k, both suites, both arms | 16 files, complete, 0 skipped, observed wake = configured, ring lag 0 |
+
+Pre-flight peaks at c1000 (clients model): threads per process 3,228
+(eventfd; 2,263 futex), system-wide 6,192; largest `/proc/<pid>/maps` 14,868
+lines; fds per process 4,119 (eventfd) / 1,247 (futex); eventfds per process
+2,002 and `.fds.sock` files 1,004 (2 eventfds and one socket per connection;
+none for control segments); `/dev/shm` peak 1.5-2.0 GB. Connect time for 1000
+SHM clients 1.6-2.8 s (UDS 0.2-0.5 s). Before the D9 change the same
+pre-flight peaked at 7,248 threads per process and 31k maps lines.
+
+Round-4 commits: `git log 765f8346..bench/grfc-g3` (bench) and
+`git log 610b4d10..fix/shm-flow-control` (fix).
+
+### Final Linux run
+
+One command per preset, from a clean clone of `bench/grfc-g3` at the frozen
+HEAD (repo at `$HOME/grpc-dotnet-shm`, SDK at `$HOME/.dotnet`):
+
+```bash
+cd $HOME/grpc-dotnet-shm
+bash benchmark-shm/run_g3_matrix.sh --dotnet $HOME/.dotnet/dotnet --shm-profile default  --host-note "Azure Standard_D16as_v5, dedicated"
+bash benchmark-shm/run_g3_matrix.sh --dotnet $HOME/.dotnet/dotnet --shm-profile futex    --host-note "Azure Standard_D16as_v5, dedicated"
+bash benchmark-shm/run_g3_matrix.sh --dotnet $HOME/.dotnet/dotnet --shm-profile spin     --host-note "Azure Standard_D16as_v5, dedicated"
+bash benchmark-shm/run_g3_matrix.sh --dotnet $HOME/.dotnet/dotnet --shm-profile frame16k --host-note "Azure Standard_D16as_v5, dedicated"
+```
+
+Prerequisites: x86-64; .NET SDK 10.0.405 (runtime 10.0.16) via
+`dotnet-install.sh --version 10.0.405 --install-dir $HOME/.dotnet`; network
+access to nuget.org for the first restore; git, python3 >= 3.9, procps;
+`ulimit -n` >= 8192 (peak 4,119 fds per process), tasks/threads >= 20k for
+the user (peak ~6.2k system-wide), `vm.max_map_count` >= 65530 (peak 15k),
+`net.core.somaxconn` >= 4096 (UDS servers listen with backlog 4096),
+`/dev/shm` with >= 4 GiB free and no `grpc_shm_*` leftovers. Run
+`dotnet test test/Grpc.Net.SharedMemory.Tests -c Release` (expect 493 passed)
+and each preset with `--smoke` first.
+
+## Round 3 (reference)
+
+### Branches (no PR opened)
 
 | Branch | HEAD | Base | Contents |
 |---|---|---|---|
@@ -378,20 +469,13 @@ by the D7 runs above, with `shm_profile` recorded.
 
 ## For the final run
 
-Windows and Linux, on the final commit, from a clean tree, building on each
-OS:
-
-```bash
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path>                          # default (no spin), full matrix
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile spin       # adaptive spin, for comparison
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile eventfd    # Linux only
-bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile frame16k   # outside the profile
-```
+See [Final Linux run](#final-linux-run) above (round 4 replaces the
+`eventfd` preset with `futex`; eventfd is the default).
 
 ## Verification
 
 ```bash
-dotnet test test/Grpc.Net.SharedMemory.Tests -c Release          # Windows 660 passed; Linux 460 passed
+dotnet test test/Grpc.Net.SharedMemory.Tests -c Release          # round 4: Windows 691 passed; Linux 493 passed (eventfd and futex)
 git diff fix/shm-flow-control bench/grfc-g3 -- src test           # empty
 bash benchmark-shm/run_g3_matrix.sh --dotnet <path> --shm-profile default --smoke
 python -I benchmark-shm/check_consistency.py <default.json> <equal.json>
