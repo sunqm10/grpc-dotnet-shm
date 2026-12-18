@@ -163,17 +163,40 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
     private CancellationToken _disposeToken;
     private Thread? _controlLoop;
 
+    private readonly object _controlLoopLock = new();
+    private bool _controlLoopStopped;
+
     private void EnsureControlLoop()
     {
         if (Volatile.Read(ref _controlLoop) != null)
         {
             return;
         }
-        var thread = new Thread(ControlLoop) { IsBackground = true, Name = "SHM control " + _baseName };
-        if (Interlocked.CompareExchange(ref _controlLoop, thread, null) == null)
+        // Created and started under a lock that dispose also takes, so a
+        // dispose racing the first accept never joins a thread that was
+        // published but not yet started (ThreadStateException), and no loop
+        // starts reading a control segment already torn down.
+        lock (_controlLoopLock)
         {
+            if (_controlLoop != null || _controlLoopStopped)
+            {
+                return;
+            }
+            var thread = new Thread(ControlLoop) { IsBackground = true, Name = "SHM control " + _baseName };
             thread.Start();
+            Volatile.Write(ref _controlLoop, thread);
         }
+    }
+
+    private void StopControlLoop()
+    {
+        Thread? loop;
+        lock (_controlLoopLock)
+        {
+            _controlLoopStopped = true;
+            loop = _controlLoop;
+        }
+        loop?.Join(TimeSpan.FromSeconds(5));
     }
 
     private void ControlLoop()
@@ -615,7 +638,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
 
         // Let the control loop leave its blocked ring read (it observes the
         // cancelled token) before the rings it reads are torn down.
-        _controlLoop?.Join(TimeSpan.FromSeconds(5));
+        StopControlLoop();
 
         // Close control segment
         _controlRx.Dispose();
@@ -647,7 +670,7 @@ public sealed class ShmControlListener : IDisposable, IAsyncDisposable
 
         // Let the control loop leave its blocked ring read (it observes the
         // cancelled token) before the rings it reads are torn down.
-        _controlLoop?.Join(TimeSpan.FromSeconds(5));
+        StopControlLoop();
 
         // Close control segment
         _controlRx.Dispose();
