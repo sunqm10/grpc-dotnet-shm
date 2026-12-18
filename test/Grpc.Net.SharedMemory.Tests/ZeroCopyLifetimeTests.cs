@@ -166,6 +166,11 @@ public class ZeroCopyLifetimeTests
         var name = $"grpc_zclife_{Guid.NewGuid():N}";
         using var seg = Segment.Create(name, ringCapacity: MiB, maxStreams: 10);
         var ring = seg.RingA;
+        // Write through the opener (the client produces Ring A), read on the
+        // creator, as a connection does: with the eventfd wake each side
+        // signals its peer, so one side cannot wake itself.
+        using var peer = Segment.Open(name);
+        var tx = peer.RingA;
         const int Messages = 3000;
         var sizes = new[] { 70 * 1024, 100, 96 * 1024, 2000, 65 * 1024 };
 
@@ -174,7 +179,7 @@ public class ZeroCopyLifetimeTests
         {
             for (var i = 0; i < Messages; i++)
             {
-                FrameProtocol.WriteMessage(ring, streamId: 1, Lpm(sizes[i % sizes.Length], i), isLast: false,
+                FrameProtocol.WriteMessage(tx, streamId: 1, Lpm(sizes[i % sizes.Length], i), isLast: false,
                     cancellationToken: cts.Token);
             }
         });
@@ -225,9 +230,14 @@ public class ZeroCopyLifetimeTests
         var name = $"grpc_zcpin_{Guid.NewGuid():N}";
         using var seg = Segment.Create(name, ringCapacity: MiB, maxStreams: 10);
         var ring = seg.RingA;
+        // Write through the opener (the client produces Ring A), read on the
+        // creator, as a connection does: with the eventfd wake each side
+        // signals its peer, so one side cannot wake itself.
+        using var peer = Segment.Open(name);
+        var tx = peer.RingA;
 
         var abandoned = Lpm(128 * 1024, 42);
-        FrameProtocol.WriteMessage(ring, streamId: 1, abandoned, isLast: true);
+        FrameProtocol.WriteMessage(tx, streamId: 1, abandoned, isLast: true);
         var (_, held) = FrameProtocol.ReadFramePayload(ring, zeroCopy: true);
         Assert.That(held.IsSpeculativeZeroCopy, Is.True, "test sanity: the view must be ZC");
 
@@ -238,7 +248,7 @@ public class ZeroCopyLifetimeTests
         {
             for (var i = 0; i < Later; i++)
             {
-                FrameProtocol.WriteMessage(ring, streamId: 3, Lpm(1000, i), isLast: false, cancellationToken: cts.Token);
+                FrameProtocol.WriteMessage(tx, streamId: 3, Lpm(1000, i), isLast: false, cancellationToken: cts.Token);
             }
         });
         var reader = Task.Run(() =>
@@ -304,6 +314,11 @@ public class ZeroCopyLifetimeTests
         var name = $"grpc_zcchain_{Guid.NewGuid():N}";
         using var seg = Segment.Create(name, ringCapacity: 4 * MiB, maxStreams: 10);
         var ring = seg.RingA;
+        // Write through the opener (the client produces Ring A), read on the
+        // creator, as a connection does: with the eventfd wake each side
+        // signals its peer, so one side cannot wake itself.
+        using var peer = Segment.Open(name);
+        var tx = peer.RingA;
         ring.SingleStreamMode = true;
         Http2Codec.SetStreamLiveness(ring, id => id != 1); // stream 1 was reset locally
 
@@ -311,7 +326,7 @@ public class ZeroCopyLifetimeTests
         const int First = 512 * 1024;
         var first = new byte[5 + First];
         BinaryPrimitives.WriteUInt32BigEndian(first.AsSpan(1, 4), Body);
-        WriteData(ring, 1, first);
+        WriteData(tx, 1, first);
 
         var (h, chunk) = FrameProtocol.ReadFramePayload(ring, zeroCopy: true);
         Assert.That((h.Flags & MessageFlags.More) != 0 && chunk.IsSpeculativeZeroCopy, Is.True,
@@ -332,9 +347,9 @@ public class ZeroCopyLifetimeTests
         var rest = Body - First;
         for (var sent = 0; sent < rest; sent += 256 * 1024)
         {
-            WriteData(ring, 1, new byte[Math.Min(256 * 1024, rest - sent)]);
+            WriteData(tx, 1, new byte[Math.Min(256 * 1024, rest - sent)]);
         }
-        FrameProtocol.WriteMessage(ring, streamId: 3, Lpm(100, 5), isLast: true);
+        FrameProtocol.WriteMessage(tx, streamId: 3, Lpm(100, 5), isLast: true);
 
         Assert.That(next.Wait(TimeSpan.FromSeconds(10)), Is.True);
         var (h3, p3) = next.Result;

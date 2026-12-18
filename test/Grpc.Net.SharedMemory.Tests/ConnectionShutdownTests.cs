@@ -159,6 +159,28 @@ public class ConnectionShutdownTests
             "the segment must be unmapped once the reader has exited");
     }
 
+    /// <summary>
+    /// Found in the round-4 Linux gate: a listener disposed while its first
+    /// accept was starting the control loop joined a thread that was
+    /// published but not yet started, and DisposeAsync threw
+    /// ThreadStateException.
+    /// </summary>
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task ListenerDispose_RacingTheFirstAccept_DoesNotThrow()
+    {
+        for (var i = 0; i < 100; i++)
+        {
+            var listener = new ShmControlListener($"grpc_test_{Guid.NewGuid():N}", ringCapacity: 64 * 1024);
+            using var cts = new CancellationTokenSource();
+            var accept = Task.Run(() => listener.AcceptAsync(cts.Token));
+            var dispose = Task.Run(async () => await listener.DisposeAsync());
+            Assert.DoesNotThrowAsync(async () => await dispose);
+            cts.Cancel();
+            try { await accept; } catch (OperationCanceledException) { } catch (ObjectDisposedException) { }
+        }
+    }
+
     private static ShmConnectionLostException? Loss(ShmGrpcStream stream) =>
         (ShmConnectionLostException?)typeof(ShmGrpcStream)
             .GetField("_connectionLoss", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(stream);
