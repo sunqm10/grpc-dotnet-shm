@@ -227,7 +227,14 @@ public class FlowControlProfileTests
         }
         var output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
         // The child removes its segments; this catches a killed or crashed child.
-        Segment.TryRemoveSegmentsByPrefix("fcprofile_");
+        // Not after a "dial" child: it creates none, and several run at once
+        // against one server, so this sweep deleted a data segment the server
+        // had just accepted for a dialer in another process (the dialer then
+        // failed with "Segment ... not found"; seen once in the round-4 gate).
+        if (scenario != "dial")
+        {
+            Segment.TryRemoveSegmentsByPrefix("fcprofile_");
+        }
         TestContext.Out.WriteLine(output);
 
         Assert.That(exited, Is.True, $"Scenario process did not exit within 3 minutes (killed).\n{output}");
