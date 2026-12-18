@@ -1354,6 +1354,10 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
             o.MaxReceiveMessageSize = 512 * 1024 * 1024;
             o.MaxSendMessageSize = 512 * 1024 * 1024;
         });
+        // Accept queue for 1000 clients dialing at once: Kestrel's default
+        // 512 overflowed at c1000 on Linux (connect: EAGAIN). The kernel caps
+        // it at net.core.somaxconn, which is also what Go listens with.
+        builder.WebHost.UseSockets(o => o.Backlog = 4096);
         builder.WebHost.ConfigureKestrel(k =>
         {
             k.ListenUnixSocket(udsPath!, lo => lo.Protocols = HttpProtocols.Http2);

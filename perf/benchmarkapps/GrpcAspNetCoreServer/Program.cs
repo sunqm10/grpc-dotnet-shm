@@ -237,6 +237,11 @@ public class Program
                 webBuilder.UseSockets(options =>
                 {
                     options.WaitForDataBeforeAllocatingBuffer = false;
+                    // gRFC G3 benchmarks: accept queue for 1000 clients
+                    // dialing at once. Kestrel's default 512 overflowed at
+                    // c1000 on Linux (connect: EAGAIN); the kernel caps it at
+                    // net.core.somaxconn, which is also what Go listens with.
+                    options.Backlog = 4096;
                 });
             })
             .ConfigureLogging(loggerFactory =>
