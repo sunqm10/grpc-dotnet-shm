@@ -48,7 +48,7 @@ while [ "$SECONDS" -lt "$end" ]; do
   printf '%s\tsystem\t-\t-\t%s\t-\t-\t-\t%s\t%s\t%s\n' "$utc" "${sys_threads:--}" "$shm_used" "$shm_avail" "$socks" >> "$OUT"
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
-    cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+    cmd=$( { tr '\0' ' ' < "$d/cmdline"; } 2>/dev/null) || continue   # the process may be gone
     [ -n "$cmd" ] || continue
     echo "$cmd" | grep -Eq -- "$MATCH" || continue
     case "$cmd" in *preflight_monitor.sh*) continue ;; esac
