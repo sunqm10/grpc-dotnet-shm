@@ -25,7 +25,7 @@ memory.
 > Linux. Quote these numbers only as a preview of `f8db88f2`.
 
 **Platform status: Windows only.** Linux is the primary target and will be
-measured on bare metal with the same command. Earlier Linux figures came from
+measured on a dedicated Azure VM (native Linux, not WSL2) with the same command. Earlier Linux figures came from
 WSL2 and are not Linux results; see [Historical data](#historical-data).
 
 ## Headline (official harness, equal arm, Windows)
@@ -201,6 +201,40 @@ connections up it costs more, and both transports keep the machine near
 saturation from 10 clients on, so latency there reflects CPU cost as much as
 transport.
 
+**From round 4 on** (not in the preview files above) machine CPU excludes
+hypervisor steal: on Linux `system_cpu_percent = 100 * (total - idle - iowait
+- steal) / total` over `/proc/stat`, and steal is reported on its own as
+`steal_pct` (null on Windows, which has no steal counter); the formula is in
+each file's `system_cpu_method`. Each file also records host quiescence (rules
+in `benchmark-shm/g3_host.py`, the same as Go's):
+
+- `blocks[]`: per driver block, a 3 s idle baseline (`baseline_busy_cores`,
+  `baseline_steal_pct`, `baseline_waited_s`; the driver waits up to 600 s for
+  a quiet host: at most 0.5 busy cores, at most 1 % steal and no benchmark
+  process, then measures anyway with `baseline_wait_timeout`) and the anchor
+  cell (equal arm, UDS unary 1 B c1 multiplexed: `p50_us`,
+  `reference_p50_us` = the preset's first anchor, `drift_pct`, `flagged` above
+  10 %).
+- Per repetition (`runs[].repetitions_detail[]`): `p50_us`, `p99_us`, `rps`,
+  `utc`, `block`, `steal_pct`, `baseline_busy_cores`, `other_busy_cores`
+  (machine busy cores minus the benchmark's own client + server process cores:
+  `cpu_us_per_op * rps` in ringbench, process CPU sampled by the driver in the
+  official suite), `anchor_drift_pct`, `flags` (`other_load` above 0.5 core,
+  `anchor_drift`, `baseline_wait_timeout`), `client_threads` /
+  `server_threads` (largest thread count sampled, Linux), `wake`
+  (`configured` / `observed`, SHM only) and `refused_streams_sent` /
+  `refused_streams_received`. Runs carry the medians (`max` for refused
+  streams), `rps`, `host_flags` and `host_flagged_reps`.
+- `wake.observed` (Linux SHM): eventfd descriptors of the client and server
+  processes, against a baseline before the connections, plus the segment's
+  `.fds.sock` files; at least 2 eventfds per connection in each process and
+  one socket per connection is `eventfd`, otherwise `futex`. An eventfd preset
+  fails a repetition that observed anything else (recorded in `err` and
+  `skipped`). Windows is always `windows-named-event`.
+- `host_kind` (`vm-hyperv`, `vm`, `wsl2`, `physical:<model>`, `unknown`) and
+  `host_note` (the driver's `--host-note`), and `throughput_unit`:
+  `throughput_mb_per_s` is MiB/s (2^20 B), one direction, in both suites.
+
 ## Spin
 
 - **Windows, recorded in every file:** no spin. The ring's adaptive wait spin is
@@ -214,9 +248,17 @@ transport.
   `src/Grpc.Net.SharedMemory/ENVIRONMENT_VARIABLES.md`.
 - **Linux spun by default at `f8db88f2`:** the futex path spun 2,000-10,000
   iterations before blocking. From the round-3 close-out it does not
-  (`SHM_FUTEX_SPIN_ITERATIONS` unset = 0); `--shm-profile spin` measures the
-  old adaptive spin (`SHM_FUTEX_SPIN_ITERATIONS=adaptive`) and
-  `--shm-profile eventfd` the eventfd wake, as recorded presets.
+  (`SHM_FUTEX_SPIN_ITERATIONS` unset = 0). From round 4 the Linux default wake
+  is eventfd (never spins); `--shm-profile futex` measures the futex fallback
+  (`SHM_EVENTFD_WAKE=0`) and `--shm-profile spin` the futex wait with the old
+  adaptive spin (2,000-10,000 iterations, starting at 3,000, never below
+  2,000), both as recorded presets for comparison with the default. The .NET
+  and Go `spin` presets differ (Go: adaptive spin of at most 2,000 iterations
+  on its eventfd wake): compare each with its own language's default, not
+  with each other cell by cell.
+- **Not switchable:** the ReceiveStriper threads wait on a `Task`
+  (`GetAwaiter().GetResult()`), and .NET's blocking `Task` wait spins briefly
+  before it parks. Every file's `spin.notes` lists the spin sources.
 
 ## Scaling costs measured along the way
 
@@ -331,8 +373,13 @@ net10.0-only).
   `--h2HeaderTableSize`. It logs the Kestrel HTTP/2 limits in effect.
 - The SHM server path runs the standalone `ShmGrpcServer` and does not go through
   ASP.NET Core; the UDS path does.
-- The official harness measures no process CPU or memory (`null`); machine CPU
-  is sampled by the driver.
+- The official harness measures no process CPU or memory (`cpu_us_per_op` and
+  `rss_peak_mb` are `null`); machine CPU, and from round 4 the client's and
+  server's process CPU and thread counts, are sampled by the driver.
+- For the driver, the SHM paths print `SHM eventfd fds before connect: N`
+  (client, Linux), `SHM refused stream retries: N` (client, at the end) and
+  `SHM refused streams sent: N` (server, on every change); the counters are
+  internal to the transport and read by reflection (`n/a` when absent).
 
 ## Historical data
 
@@ -346,14 +393,15 @@ Kept in place, not to be quoted as current results:
   than 2²⁴−1). The single-stream (c1) results are superseded by the clients
   model at c1.
 - **All `linux` directories are WSL2** (`os: linux-wsl2`), not Linux. Linux
-  results are pending a bare-metal run.
+  results are pending the run on the dedicated Azure VM.
 
 ## Reproducing
 
 The same command on Windows (Git Bash) and Linux, from a clean tree:
 
 ```bash
-bash benchmark-shm/run_g3_matrix.sh [--dotnet <path to dotnet>] [--shm-profile default|spin|eventfd|frame16k]
+bash benchmark-shm/run_g3_matrix.sh --dotnet <path to dotnet> [--shm-profile default|futex|spin|frame16k] \
+  [--host-note "<host description>"] [--os-label <output label>] [--smoke]
 ```
 
 **Build on the OS you measure.** The library compiles platform code with
@@ -363,8 +411,15 @@ The script builds at HEAD on the machine it runs on.
 
 `--shm-profile` selects a preset from `benchmark-shm/shm_profiles.json`; every
 file records it as `shm_profile`, and non-default presets write to
-`out/g3/<os>/profile-<name>/`. `frame16k` is outside the SHM/H2-1 profile.
-`--smoke` runs a few-minute check of the same path.
+`out/g3/<os>/profile-<name>/`. `futex` and `spin` run on Linux only (gated on
+the detected OS; `--os-label` only names the output directory). `frame16k` is
+outside the SHM/H2-1 profile, and besides capping DATA frames at 16 KiB it
+turns off the inline-continuation fast path and the server's
+HEADERS+DATA+trailers coalescing, so each stream frame costs one extra
+thread-pool hop. `--host-note` is recorded as `host_note`. Before every block
+the driver waits for a quiet host, takes the idle baseline and runs the
+anchor cell (see [Machine CPU](#machine-cpu)); a block whose cells are all
+measured is skipped. `--smoke` runs a few-minute check of the same path.
 
 It builds at HEAD (and refuses stale binaries), refuses any `SHM_*` variable
 other than the preset's,

@@ -301,7 +301,7 @@ to v3:
 
 ## D7 data (Linux)
 
-**WSL2, not bare metal** (`results/round3/d7-spin-wsl2/`): the only Linux
+**WSL2, not the dedicated Azure VM** (`results/round3/d7-spin-wsl2/`): the only Linux
 available here. ringbench at `aca4d9f6`, built on Linux, SHM presets
 `default` (adaptive futex spin), `nospin` (`SHM_FUTEX_SPIN_ITERATIONS=0`) and
 `eventfd`, unary and streaming, 1 B and 1 KiB, c1/c10/c100, 2 s warmup, 5 s,
@@ -329,7 +329,7 @@ What it shows:
 - **The spin wins latency where a waiter is about to be woken and a core is
   free**: clients streaming c1-c100, clients unary c10. WSL2 exaggerates
   this: a cross-process wake costs ~250 µs here (every no-spin c1 cell sits at
-  260-320 µs, UDS too), versus tens of µs on bare metal.
+  260-320 µs, UDS too), versus tens of µs on a dedicated Azure VM.
 - **The spin is unstable at c1 unary** (322 µs in one round, 64 µs in the
   other: the adaptive cutoff lands on either side of the server's response
   time) and **costs 2-3x machine CPU at c1** (43 % vs 17 % busy).
@@ -344,7 +344,7 @@ load (c100 2-3x better here), it costs a third of the idle-ish CPU, it
 matches Windows (no spin by default), the Go prototype's `shmSpinDefault = 0`
 and the "no lock-spinning" request, and it makes futex and eventfd identical.
 The latency it gives up at low concurrency is a wake-latency question that
-must be measured on bare-metal Linux, where wakes are an order of magnitude
+must be measured on the dedicated Azure Linux VM, where wakes are an order of magnitude
 cheaper than on WSL2; the `spin` preset measures exactly that in the final
 run, against the no-spin default. (In the table above, which predates the
 change, "default" is the adaptive spin and "nospin" today's default.)
