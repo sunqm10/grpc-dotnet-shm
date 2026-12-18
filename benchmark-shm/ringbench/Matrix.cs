@@ -149,6 +149,12 @@ sealed record CellSample(
     /// <summary>Over the repetition (warmup + window): REFUSED_STREAM sent by the server, retried by the client.</summary>
     public long? RefusedStreamsSent { get; init; }
     public long? RefusedStreamsReceived { get; init; }
+    /// <summary>
+    /// SHM: after the window, the largest WriteIdx - ReadIdx left on any ring
+    /// of the cell's connections once traffic has stopped (0 = every byte
+    /// written was consumed and published; null = not checked).
+    /// </summary>
+    public long? RingLagBytes { get; init; }
 }
 
 /// <summary>
@@ -714,6 +720,7 @@ static class MatrixRunner
             Wake = wake,
             RefusedStreamsSent = sent,
             RefusedStreamsReceived = retries,
+            RingLagBytes = shm ? await HostProbe.RingLagBytesAsync(env.ShmHandlers).ConfigureAwait(false) : null,
         };
     }
 
@@ -879,7 +886,11 @@ static class MatrixRunner
             ["wake"] = s.Wake,
             ["refused_streams_sent"] = s.RefusedStreamsSent,
             ["refused_streams_received"] = s.RefusedStreamsReceived,
+            ["ring_lag_bytes"] = s.RingLagBytes,
         };
+        // A ring whose read index stays behind its write index after the
+        // traffic stopped lost consumed bytes (lifetimes-02 class): flag it.
+        if (s.RingLagBytes is > 0) flags.Add("ring_lag");
         if (err != null) d["err"] = err;
         return d;
     }

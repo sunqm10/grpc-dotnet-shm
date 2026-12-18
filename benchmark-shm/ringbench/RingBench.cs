@@ -990,8 +990,10 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
             serverEventfdBase = serverProcess.HasExited ? null : HostProbe.EventfdCount(serverProcess.Id);
         }
 
-        GrpcChannel NewChannel() => GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(
-            new ShmControlHandler(segmentName, new ShmClientTransportOptions
+        var handlers = new List<ShmControlHandler>();
+        GrpcChannel NewChannel()
+        {
+            var handler = new ShmControlHandler(segmentName, new ShmClientTransportOptions
             {
                 SingleStreamMode = cell.ShmSingleStream,
                 RingCapacity = cell.ShmRingBytes,
@@ -1001,7 +1003,10 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
                 // SocketsHttpHandler) instead of the pool opening more.
                 MaxConnectionCount = 1,
                 ConnectTimeout = TimeSpan.FromSeconds(120),
-            })));
+            });
+            handlers.Add(handler);
+            return GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(handler));
+        }
         for (int i = 0; i < cell.Clients; i++)
             channels.Add(NewChannel());
         var clients = channels.Select(c => new BenchmarkService.BenchmarkServiceClient(c)).ToList();
@@ -1020,6 +1025,7 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
             ShmSegmentBase = segmentName,
             ClientEventfdBase = clientEventfdBase,
             ServerEventfdBase = serverEventfdBase,
+            ShmHandlers = handlers,
         };
     }
     catch
@@ -2151,6 +2157,8 @@ sealed class BenchEnv : IAsyncDisposable
     /// <summary>SHM matrix cells on Linux: eventfds of the client and the server process before any connection.</summary>
     public int? ClientEventfdBase { get; init; }
     public int? ServerEventfdBase { get; init; }
+    /// <summary>SHM matrix cells: the client handlers (their connections' rings are checked after each window).</summary>
+    public IReadOnlyList<ShmControlHandler>? ShmHandlers { get; init; }
     private readonly Func<Task> _cleanup;
 
     public BenchEnv(string transport, BenchmarkService.BenchmarkServiceClient client, GrpcChannel channel, Func<Task> cleanup, Process? serverProcess = null)

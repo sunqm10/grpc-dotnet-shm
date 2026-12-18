@@ -26,9 +26,56 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using Grpc.Net.SharedMemory;
 
 static class HostProbe
 {
+    /// <summary>
+    /// Largest WriteIdx - ReadIdx over both rings of every connection of the
+    /// given handlers, after waiting up to 1 s for in-flight bytes to be
+    /// consumed. Traffic has stopped, so a lasting lag means consumed bytes
+    /// were never published (finding lifetimes-02). Null if not readable.
+    /// </summary>
+    public static async Task<long?> RingLagBytesAsync(IReadOnlyList<ShmControlHandler>? handlers)
+    {
+        if (handlers == null) return null;
+        const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+        static object? Get(object o, string name) =>
+            (object?)o.GetType().GetField(name, F)?.GetValue(o) ?? o.GetType().GetProperty(name, F)?.GetValue(o);
+        try
+        {
+            var rings = new List<ShmRing>();
+            foreach (var h in handlers)
+            {
+                if (Get(h, "_pool") is not { } pool || Get(pool, "_connections") is not System.Collections.IEnumerable list) continue;
+                foreach (var pc in list)
+                {
+                    if (pc == null || Get(pc, "_connection") is not { } conn) continue;
+                    if (Get(conn, "TxRing") is ShmRing tx) rings.Add(tx);
+                    if (Get(conn, "RxRing") is ShmRing rx) rings.Add(rx);
+                }
+            }
+            long lag = 0;
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(1);
+            while (true)
+            {
+                lag = 0;
+                foreach (var r in rings)
+                {
+                    var st = r.GetState();
+                    if (!st.Closed) lag = Math.Max(lag, (long)(st.WriteIdx - st.ReadIdx));
+                }
+                if (lag == 0 || DateTime.UtcNow > deadline) return lag;
+                await Task.Delay(20).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public const double OtherBusyCoresThreshold = 0.5;
     public const double AnchorDriftThresholdPct = 10;
 
