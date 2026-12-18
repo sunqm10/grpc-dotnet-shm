@@ -83,6 +83,7 @@ public static class FlowControlProfileScenarios
                 "server-stream-early-return" => ServerStreamEarlyReturnAsync(options).GetAwaiter().GetResult(),
                 "duplex-sequence" => DuplexSequenceAsync(options).GetAwaiter().GetResult(),
                 "serve" => ServeAsync(options).GetAwaiter().GetResult(),
+                "duplex-heavy" => DuplexHeavyAsync(options).GetAwaiter().GetResult(),
                 "profile" => ExitOk, // just the PROFILE line
                 var other => throw new ArgumentException($"unknown scenario '{other}'"),
             };
@@ -356,13 +357,14 @@ public static class FlowControlProfileScenarios
         }
     }
 
-    private static (ShmControlHandler Handler, GrpcChannel Channel) Connect(string name, bool singleStream, int maxConnections = 0)
+    private static (ShmControlHandler Handler, GrpcChannel Channel) Connect(string name, bool singleStream, int maxConnections = 0, ulong ringCapacity = 64 * 1024 * 1024)
     {
         var handler = new ShmControlHandler(name, new ShmClientTransportOptions
         {
             SingleStreamMode = singleStream,
             ConnectTimeout = TimeSpan.FromSeconds(10),
             MaxConnectionCount = maxConnections,
+            RingCapacity = ringCapacity,
         });
         var channel = GrpcChannel.ForAddress("http://localhost", new GrpcChannelOptions
         {
@@ -587,6 +589,72 @@ public static class FlowControlProfileScenarios
             return ExitFailed;
         }
         Console.WriteLine($"OK messages={received}");
+        return ExitOk;
+    }
+
+    /// <summary>
+    /// --concurrency duplex calls on one connection with a small ring
+    /// (--ring-bytes), each echoing messages that alternate between --sizes,
+    /// for --seconds. Readers and writers of both sides wait at the same time
+    /// (the writers on ring space): a lost wake shows up as a call that stops.
+    /// </summary>
+    private static async Task<int> DuplexHeavyAsync(Dictionary<string, string> o)
+    {
+        var concurrency = Int(o, "concurrency", 32);
+        var sizes = o["sizes"].Split(',').Select(int.Parse).ToArray();
+        var seconds = Int(o, "seconds", 5);
+        var ring = (ulong)Int(o, "ring-bytes", 1024 * 1024);
+        var stall = TimeSpan.FromSeconds(Int(o, "call-timeout-s", 10));
+
+        await using var endpoint = await StartServerAsync(singleStream: false);
+        var (handler, channel) = Connect(endpoint.Name, singleStream: false, maxConnections: 1, ringCapacity: ring);
+        using var _h = handler;
+        using var _c = channel;
+        var invoker = channel.CreateCallInvoker();
+        var stop = Stopwatch.StartNew();
+        long echoes = 0;
+        string? failure = null;
+        var workers = Enumerable.Range(0, concurrency).Select(w => Task.Run(async () =>
+        {
+            using var call = invoker.AsyncDuplexStreamingCall(s_duplex, null, new CallOptions());
+            for (var k = 0; failure == null && stop.Elapsed.TotalSeconds < seconds; k++)
+            {
+                var m = Payload(sizes[(k + w) % sizes.Length], k);
+                try
+                {
+                    await call.RequestStream.WriteAsync(m).WaitAsync(stall);
+                    if (!await call.ResponseStream.MoveNext(CancellationToken.None).WaitAsync(stall))
+                    {
+                        failure ??= $"call {w}: ended early";
+                        return;
+                    }
+                }
+                catch (TimeoutException)
+                {
+                    failure ??= $"call {w}: stalled on message {k} ({m.Value.Length} bytes) for {stall.TotalSeconds:0} s";
+                    return;
+                }
+                if (call.ResponseStream.Current.Value.Length != m.Value.Length)
+                {
+                    failure ??= $"call {w}: echo {k} has the wrong size";
+                    return;
+                }
+                Interlocked.Increment(ref echoes);
+            }
+            await call.RequestStream.CompleteAsync();
+        })).ToArray();
+        var all = Task.WhenAll(workers);
+        if (await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(seconds) + stall * 2)) != all)
+        {
+            Console.WriteLine($"FAIL hung: {echoes} echoes done, {failure}");
+            return ExitHung;
+        }
+        if (failure != null)
+        {
+            Console.WriteLine($"FAIL {failure}; {echoes} echoes done");
+            return ExitHung;
+        }
+        Console.WriteLine($"OK echoes={echoes}");
         return ExitOk;
     }
 
