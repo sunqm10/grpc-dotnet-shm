@@ -107,13 +107,17 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     // ~250 streams in the 1000-stream bench cell; HOL within a stripe
     // is bounded to that 250-stream subset.
     //
-    // Disabled by setting SHM_RECEIVE_STRIPER=0 (default ON). When
-    // null the legacy path runs: reader Thread calls
-    // stream.OnFrameReceived directly, one TryWrite per frame, paying
-    // the per-channel SetResult dispatch tax.
+    // OFF by default since round 4 (D9); SHM_RECEIVE_STRIPER=1 enables
+    // it. When null the reader thread calls stream.OnFrameReceived
+    // directly, one TryWrite per frame, and consumers continue on the
+    // thread pool. Measured with ringbench, multiplexed unary 1 B c100:
+    // the striper made SHM 2-3x slower than UDS (WSL2: 2.6-4.0 ms vs UDS
+    // 1.4-1.6 ms; without it 0.9-1.1 ms): every frame cost the reader a
+    // cross-thread wake of a stripe thread, and the client reader thread
+    // ran at ~90 % CPU. It also cost 4 threads per connection.
     private static readonly bool s_useReceiveStriper =
-        !string.Equals(Environment.GetEnvironmentVariable("SHM_RECEIVE_STRIPER"),
-            "0", StringComparison.Ordinal);
+        string.Equals(Environment.GetEnvironmentVariable("SHM_RECEIVE_STRIPER"),
+            "1", StringComparison.Ordinal);
     private readonly Synchronization.ReceiveStriper? _receiveStriper;
 
     /// <summary>
