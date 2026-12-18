@@ -422,6 +422,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         // task launch.
         Wire.Http2Codec.SetOnDataFrame(RxRing, OnDataFrame);
         Wire.Http2Codec.SetOnMessageStart(RxRing, OnMessageStart);
+        Wire.Http2Codec.SetStreamLiveness(RxRing, _streams.ContainsKey);
 
         // Start background frame reader
         _frameReaderTask = FrameReaderLoopAsync();
@@ -616,6 +617,10 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     {
         _peerGone = true;
         Interlocked.MemoryBarrier(); // pairs with CreateStream's re-check
+        // No more streams will arrive: let the server's accept loop end so it
+        // disposes this connection now rather than at the next CONNECT's
+        // purge (finding close-failure-client-never-publishes-closed).
+        _incomingStreamsChannel.Writer.TryComplete();
         foreach (var stream in _streams.Values)
         {
             var unprocessed = _goAwayReceived && _isClient && stream.StreamId > _goAwayLastStreamId;
@@ -798,7 +803,10 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     private void ProcessFrame(FrameHeader header, FramePayload payload)
     {
         var payloadLength = payload.Length;
-        var payloadMemory = payload.Memory;
+        // Not payload.Memory here: reading it marks a zero-copy view as in
+        // use, and a Message's view must stay untouched until its consumer
+        // reads it, or the reader cannot copy it out when nobody does
+        // (ZcView, finding lifetimes-06). Control frames read it below.
 
         switch (header.Type)
         {
@@ -863,18 +871,18 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                 break;
 
             case FrameType.Ping:
-                HandlePing(header, payloadMemory.Span);
+                HandlePing(header, payload.Memory.Span);
                 payload.Release();
                 break;
 
             case FrameType.Pong:
-                HandlePong(header, payloadMemory.Span);
+                HandlePong(header, payload.Memory.Span);
                 payload.Release();
                 break;
 
             case FrameType.GoAway:
             {
-                var (lastStreamId, message) = DecodeGoAwayPayload(payloadMemory.Span.Slice(0, payloadLength));
+                var (lastStreamId, message) = DecodeGoAwayPayload(payload.Memory.Span.Slice(0, payloadLength));
                 payload.Release(); // Release before invoking user callback to prevent leak on throw.
                 _goAwayLastStreamId = lastStreamId;
                 _goAwayReceived = true;
@@ -907,7 +915,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
                 }
 
                 var increment = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
-                    payloadMemory.Span.Slice(0, payloadLength));
+                    payload.Memory.Span.Slice(0, payloadLength));
                 AddSendQuota(header.StreamId, increment);
                 payload.Release();
                 break;
@@ -1094,11 +1102,27 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
     /// <summary>
     /// Rejects a stream by sending TRAILERS with an error.
     /// </summary>
+    private static long s_refusedStreamsSent;
+
+    /// <summary>
+    /// The wake mechanism this connection's rings use: <c>"eventfd"</c>,
+    /// <c>"futex"</c> or <c>"windows-named-event"</c> (gRFC G3: a binding
+    /// SHOULD report which mechanism a connection selected).
+    /// </summary>
+    internal string WakeMechanism => _segment.WakeMechanism;
+
+    /// <summary>
+    /// Streams this process refused with RST_STREAM(REFUSED_STREAM), all
+    /// connections (diagnostics; recorded per benchmark cell).
+    /// </summary>
+    internal static long RefusedStreamsSent => Interlocked.Read(ref s_refusedStreamsSent);
+
     /// <summary>
     /// Refuses a stream the server will not process: RST_STREAM(REFUSED_STREAM).
     /// </summary>
     private void RefuseStream(uint streamId)
     {
+        Interlocked.Increment(ref s_refusedStreamsSent);
         try
         {
             var code = new byte[4];
@@ -1405,6 +1429,14 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             // Phase B: nudge the writer task to drain any deferred
             // entries on this stream whose quota is now sufficient.
             _frameWriter?.NotifyQuotaUpdated(streamId);
+        }
+        else if (_frameWriter != null && _frameWriter.ParkedStreams.TryGetValue(streamId, out var parked))
+        {
+            // Disposed locally with frames still parked for credit: the peer
+            // is still reading the stream, and this credit lets the writer
+            // finish it (finding ordering-flow-01).
+            parked.AddSendQuota(clamped);
+            _frameWriter.NotifyQuotaUpdated(streamId);
         }
         else
         {
@@ -1732,6 +1764,36 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Unmaps the segment once the reader thread is out of ring memory: now if
+    /// it has exited, otherwise when it does. Dispose can run ON the reader
+    /// thread (a pool drain completing on TRAILERS, an inline continuation);
+    /// it used to skip the unmap then and leak the segment for good (findings
+    /// lifetimes-05, close-failure-drain-dispose-on-reader-leaks-segment).
+    /// Zero-copy views nobody has started on are copied out first; the unmap
+    /// itself still waits for views in use (see <see cref="Segment"/>).
+    /// </summary>
+    private void DisposeSegmentOnceReaderExits()
+    {
+        void Unmap()
+        {
+            try { RxRing.DetachUntouchedZcViews(); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"ShmConnection: detach views: {ex.Message}"); }
+            _segment.Dispose();
+        }
+
+        var onReaderThread = _frameReaderThread != null && Thread.CurrentThread == _frameReaderThread;
+        if (!onReaderThread && _frameReaderTask.IsCompleted)
+        {
+            Unmap();
+        }
+        else
+        {
+            _frameReaderTask.ContinueWith(static (_, state) => ((Action)state!)(), (Action)Unmap,
+                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -1827,8 +1889,8 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
             // so operators notice.
             System.Diagnostics.Debug.WriteLine(
                 readerSelfJoin
-                    ? "ShmConnection.Dispose: called from reader Thread (inline continuation); leaking Segment to avoid use-after-free."
-                    : "ShmConnection.Dispose: frame reader did not exit in 5 s; leaking Segment to avoid use-after-free.");
+                    ? "ShmConnection.Dispose: called from the reader thread; the segment is unmapped when the reader exits."
+                    : "ShmConnection.Dispose: frame reader did not exit in 5 s; the segment is unmapped if and when it does.");
         }
 
         // Stop the receive-side fan-out AFTER the reader Thread has
@@ -1861,16 +1923,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         Interlocked.Exchange(ref _clientStreamCount, 0);
         Interlocked.Exchange(ref _serverStreamCount, 0);
 
-        // Only dispose the Segment if the reader has confirmed it is
-        // outside any header.WriteIdx read. The readerSelfJoin path
-        // (Dispose called from the reader Thread itself via an inline
-        // user continuation) ALSO skips segment dispose because the
-        // reader is mid-ProcessFrame and will touch ring memory after
-        // this Dispose call unwinds.
-        if (!readerSelfJoin && _frameReaderTask.IsCompleted)
-        {
-            _segment.Dispose();
-        }
+        DisposeSegmentOnceReaderExits();
         // BUG-FIX (round-10 GPT-5.5 #10): dispose the connection-level
         // send-quota wake MRES (allocated alongside _connSendQuota in
         // the field initialiser). Without this the kernel wait handle
@@ -1939,8 +1992,8 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         {
             System.Diagnostics.Debug.WriteLine(
                 readerSelfJoinAsync
-                    ? "ShmConnection.DisposeAsync: called from reader Thread (inline continuation); leaking Segment to avoid use-after-free."
-                    : "ShmConnection.DisposeAsync: frame reader did not exit in 5 s; leaking Segment to avoid use-after-free.");
+                    ? "ShmConnection.DisposeAsync: called from the reader thread; the segment is unmapped when the reader exits."
+                    : "ShmConnection.DisposeAsync: frame reader did not exit in 5 s; the segment is unmapped if and when it does.");
         }
 
         // See sync Dispose for rationale on striper-after-reader ordering.
@@ -1963,12 +2016,7 @@ public sealed class ShmConnection : IDisposable, IAsyncDisposable
         Interlocked.Exchange(ref _clientStreamCount, 0);
         Interlocked.Exchange(ref _serverStreamCount, 0);
 
-        // Only dispose the Segment if the reader has confirmed it is
-        // outside any header.WriteIdx read.
-        if (readerExited)
-        {
-            _segment.Dispose();
-        }
+        DisposeSegmentOnceReaderExits();
         // BUG-FIX (round-10 GPT-5.5 #10): see sync Dispose for rationale.
         try { _connSendQuotaWake.Dispose(); }
         catch { /* defensive: never throw from DisposeAsync */ }

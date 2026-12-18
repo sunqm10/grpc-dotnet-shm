@@ -99,6 +99,32 @@ internal sealed partial class ControlExchangeLock : IDisposable
         }
     }
 
+    /// <summary>
+    /// Creates the lock file if missing, mode 0600, without taking any lock
+    /// (the listener's create-at-startup). Raw open(2) on Linux for the
+    /// reason above.
+    /// </summary>
+    internal static void CreateFile(string lockPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            File.OpenHandle(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite).Dispose();
+            return;
+        }
+        const int O_RDWR = 0x2, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
+        int fd;
+        do
+        {
+            fd = LinuxOpen(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0x180 /* 0600 */);
+        }
+        while (fd < 0 && Marshal.GetLastPInvokeError() == EINTR);
+        if (fd < 0)
+        {
+            throw new IOException($"Cannot create control exchange lock '{lockPath}' (errno {Marshal.GetLastPInvokeError()}).");
+        }
+        LinuxClose(fd);
+    }
+
     private void Open(string lockPath)
     {
         if (OperatingSystem.IsWindows())

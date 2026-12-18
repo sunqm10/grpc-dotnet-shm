@@ -176,6 +176,7 @@ public sealed class ShmRing : IDisposable
         // Initialize pending read index from current shared read index
         ref var header = ref GetHeader();
         _pendingReadIdx = Volatile.Read(ref header.ReadIdx);
+        _committedReadIdx = _pendingReadIdx;
     }
 
     /// <summary>
@@ -302,14 +303,51 @@ public sealed class ShmRing : IDisposable
     //   - The reader-side FrameReaderLoop is single-threaded; CommitReadRaw is
     //     only called from that thread or from EndZcReservation (consumer side).
 
-    // Note: NOT marked `volatile` because we access this field via
-    // Volatile.Read/Write everywhere — taking a `ref` to a `volatile`
-    // field would silently strip the volatile semantics (CS0420) and
-    // mixing `volatile` keyword with explicit Volatile.Read/Write is
-    // confusing. Volatile.Read provides acquire semantics, Volatile.Write
-    // provides release semantics, which is exactly what we need.
-    private bool _zcActive;
-    private ulong _deferredReadIdxTarget; // furthest absolute idx wanting commit
+    // Publication protocol (round 4; replaces a deferred-target scheme that
+    // lost commits racing the end of a hold and could publish the next
+    // hold's bytes, findings lifetimes-01/02):
+    //
+    //   _committedReadIdx  reader-local count of every byte the reader has
+    //                      consumed (advanced by each CommitReadRaw, never
+    //                      derived from the shared index, which lags while a
+    //                      hold is active).
+    //   _holdBase          NoHold, or the _committedReadIdx value at which the
+    //                      current ZC hold began (its anchor). Only the reader
+    //                      thread starts a hold, and only when none is active;
+    //                      only EndZcReservation ends one, by CAS from its own
+    //                      anchor, so a late or duplicate end is a no-op.
+    //                      Anchors strictly increase, so they double as hold
+    //                      generations.
+    //
+    // Anyone publishing writes max(header.ReadIdx, min(committed, holdBase)),
+    // reading committed BEFORE holdBase: a hold that starts after the read of
+    // committed has a base >= that value, and one that started before it is
+    // seen. The reader (write committed, full fence, read holdBase) and
+    // EndZcReservation (CAS holdBase, full fence, read committed) form a
+    // Dekker pair, so the last commit of a hold is published by one of them.
+    private const ulong NoHold = ulong.MaxValue;
+    private ulong _committedReadIdx;
+    private ulong _holdBase = NoHold;
+
+    // Views handed out under holds (reader-thread owned list; pruned lazily),
+    // and the number not yet released by anyone (any thread). The segment's
+    // unmap waits for the latter to reach zero (finding lifetimes-03).
+    private readonly List<ZcView> _zcViews = new();
+    private int _zcOutstanding;
+    private Action? _onZcDrained;
+
+    /// <summary>
+    /// How long the reader waits for data while a ZC hold is active before
+    /// copying out views no consumer has started on (finding lifetimes-06).
+    /// </summary>
+    internal static TimeSpan ZcIdleDetachAfter = TimeSpan.FromMilliseconds(5);
+
+    /// <summary>
+    /// Reader-thread callback run when the reader has waited
+    /// <see cref="ZcIdleDetachAfter"/> for data with a hold active: the codec
+    /// closes the chain of a stream that no longer exists locally.
+    /// </summary>
+    internal Action? ReaderIdleWhileHeld;
 
     // ===== Multi-frame chain ZC state =====
     //
@@ -342,18 +380,21 @@ public sealed class ShmRing : IDisposable
     // <c>_chainCopyMode</c>: set when chain ZC was rejected. Cleared on
     // the message's final frame.
 
-    private bool _chainOpen;
+    private int _chainOpen;
     private bool _chainCopyMode;
 
     /// <summary>True while a speculative-ZC anchor is held (deferred-publish active).</summary>
-    internal bool IsZcChainActive => Volatile.Read(ref _zcActive);
+    internal bool IsZcChainActive => Volatile.Read(ref _holdBase) != NoHold;
+
+    /// <summary>The active hold's anchor, or <c>ulong.MaxValue</c> (tests).</summary>
+    internal ulong CurrentZcAnchorForTest => Volatile.Read(ref _holdBase);
 
     /// <summary>True between codec's chain-start and chain-end (codec view).</summary>
-    internal bool IsChainOpen => Volatile.Read(ref _chainOpen);
+    internal bool IsChainOpen => Volatile.Read(ref _chainOpen) != 0;
 
     /// <summary>Codec entered a multi-frame chain. Pairs with <see cref="CloseZcChain"/>.</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    internal void OpenZcChain() => Volatile.Write(ref _chainOpen, true);
+    internal void OpenZcChain() => Volatile.Write(ref _chainOpen, 1);
 
     /// <summary>
     /// Codec emitted a chain's final frame.
@@ -376,27 +417,31 @@ public sealed class ShmRing : IDisposable
     /// concurrent consumer happens to have released ALL preceding ZC
     /// frames before the reader gets here, SpecReserved is already 0
     /// and no future Release on a pooled (wrap-copy) FramePayload can
-    /// observe the gate — <see cref="_zcActive"/> stays <c>true</c>
+    /// observe the gate — the hold stays active
     /// forever, <c>header.ReadIdx</c> stays frozen, and ring capacity
     /// permanently shrinks from the writer's perspective.
     /// </para>
     /// <para>
     /// We close that race by firing <see cref="EndZcReservation"/>
     /// defensively here when SpecReserved is observed at 0 immediately
-    /// after the close. <c>EndZcReservation</c> is idempotent
-    /// (<see cref="PublishTarget"/> is a CAS loop, the
-    /// <c>_zcActive=false</c> write is plain), so the rare race where a
-    /// concurrent Release also fires it is harmless.
+    /// after the close. The close is a full fence (Interlocked) and so is a
+    /// Release's decrement, so at least one of the two sees the other; if
+    /// both fire, the second end finds its anchor gone and does nothing.
     /// </para>
     /// </remarks>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal void CloseZcChain()
     {
-        Volatile.Write(ref _chainOpen, false);
-        if (Volatile.Read(ref SpeculativeReservedBytes) == 0
-            && Volatile.Read(ref _zcActive))
+        Interlocked.Exchange(ref _chainOpen, 0);
+        if (Volatile.Read(ref SpeculativeReservedBytes) == 0)
         {
-            EndZcReservation();
+            // Only the reader thread (this one) starts holds, so an active
+            // hold here is the chain's own.
+            var anchor = Volatile.Read(ref _holdBase);
+            if (anchor != NoHold)
+            {
+                EndZcReservation(anchor);
+            }
         }
     }
 
@@ -450,142 +495,172 @@ public sealed class ShmRing : IDisposable
     }
 
     /// <summary>
-    /// Begins a speculative-zero-copy reservation. Subsequent
-    /// <see cref="CommitReadRaw"/> calls are deferred (do not touch shared
-    /// <c>header.ReadIdx</c>) until <see cref="EndZcReservation"/> is called.
+    /// Begins a speculative-zero-copy hold at the reader's current committed
+    /// position: from here until <see cref="EndZcReservation"/> no
+    /// <see cref="CommitReadRaw"/> publishes past that position.
     /// </summary>
     /// <remarks>
-    /// Caller must guarantee no other ZC is in flight on this ring (the
-    /// consumer is single-threaded; the existing
-    /// <c>Volatile.Read(SpeculativeReservedBytes) == 0</c> gate enforces this).
-    /// Pair every call with <see cref="EndZcReservation"/> via
-    /// <see cref="FramePayload.Release"/>.
+    /// Reader thread only, and only when no hold is active (the eligibility
+    /// checks enforce it). <paramref name="baseIdx"/> is ignored: the shared
+    /// index it came from may lag while a hold is active.
     /// </remarks>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal void BeginZcReservation(ulong baseIdx)
     {
-        // Initialise the deferred target to the ZC frame's start so that
-        // even if no frames follow, EndZc has something coherent to publish.
-        // The ZC's own CommitReadRaw call (made right after BeginZc) will
-        // bump it to baseIdx + totalBytes.
-        //
-        // Ordering: write the target FIRST, then set _zcActive. Volatile.Write
-        // on _zcActive provides a release barrier so any reader-thread
-        // CommitReadRaw that observes _zcActive=true (volatile-read, acquire)
-        // will see the initialised target value, never a leftover stale value
-        // from the previous ZC cycle.
-        Volatile.Write(ref _deferredReadIdxTarget, baseIdx);
-        Volatile.Write(ref _zcActive, true);
+        _ = baseIdx;
+        // Release store; the committed-index update that follows in the
+        // frame's CommitReadRaw is a full fence, so any thread that sees a
+        // committed value past this anchor also sees the anchor.
+        Volatile.Write(ref _holdBase, Volatile.Read(ref _committedReadIdx));
     }
 
     /// <summary>
-    /// Single-frame speculative-ZC fast path: fuses
-    /// <see cref="BeginZcReservation"/> + the frame's own
-    /// <see cref="CommitReadRaw"/>-deferred bump into one atomic
-    /// sequence. The reader thread is single-threaded so no other
-    /// <see cref="CommitReadRaw"/> can race between Begin and the
-    /// frame's own deferred bump; we therefore set
-    /// <c>_deferredReadIdxTarget</c> directly to its post-frame value
-    /// instead of doing the standard
-    /// <c>(write base) → (read base) → (write base+totalBytes)</c>
-    /// triple-step. Saves 1 Volatile.Read and 1 Volatile.Write per
-    /// single-frame ZC compared to the two-call sequence.
+    /// Single-frame zero-copy: begins a hold at the frame's start and commits
+    /// the frame's <paramref name="totalBytes"/> under it.
     /// </summary>
-    /// <remarks>
-    /// Only safe when:
-    ///   - This is a SINGLE-frame ZC anchor (no chain follows). Multi-
-    ///     frame chains must use the separate
-    ///     <see cref="BeginZcReservation"/> + per-frame
-    ///     <see cref="CommitReadRaw"/> sequence so that intervening
-    ///     non-chain frames committed during the chain hold are also
-    ///     captured into <c>_deferredReadIdxTarget</c>.
-    ///   - At-most-one-ZC FIFO invariant holds (caller already verified
-    ///     <see cref="SpeculativeReservedBytes"/> == 0).
-    /// </remarks>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal void BeginSingleFrameZcCommit(ulong baseIdx, int totalBytes)
     {
-        // Set the deferred target to its FINAL value right away. Same
-        // ordering invariant as BeginZcReservation: target FIRST, then
-        // _zcActive. The Volatile.Write on _zcActive provides the release
-        // barrier so any subsequent reader observing _zcActive=true sees
-        // the post-frame target value, not stale.
-        Volatile.Write(ref _deferredReadIdxTarget, baseIdx + (ulong)totalBytes);
-        Volatile.Write(ref _zcActive, true);
+        BeginZcReservation(baseIdx);
+        CommitReadRaw(baseIdx, totalBytes);
     }
 
     /// <summary>
-    /// Ends the in-flight ZC reservation: publishes the deferred read index
-    /// to the shared <c>header.ReadIdx</c>, releasing all bytes consumed
-    /// during the ZC hold (the ZC frame itself plus any non-ZC frames that
-    /// were committed-deferred while ZC was active).
+    /// Ends the active hold if it is still the one anchored at
+    /// <paramref name="anchor"/>, and publishes everything the reader has
+    /// committed up to any hold begun since. A late or duplicate call is a
+    /// no-op; so is a call after the ring is closed.
     /// </summary>
-    /// <remarks>
-    /// CRITICAL ordering: PUBLISH header.ReadIdx FIRST, then clear
-    /// <see cref="_zcActive"/>. The reverse order has a window where a
-    /// concurrent reader-thread <see cref="CommitReadRaw"/> observes
-    /// <c>_zcActive=false</c> but <c>header.ReadIdx</c> is still at the ZC
-    /// start (we haven't CAS'd yet); the reader then takes the
-    /// immediate-publish branch with a STALE
-    /// <c>baseCommitReadIdx</c> (= ZC start) and CASes <c>header.ReadIdx</c>
-    /// to a value INSIDE the still-held ZC region. Cross-process writer
-    /// then sees those bytes as free, wraps onto them, and corrupts the
-    /// in-flight payload — observed in stress as
-    /// <c>SHM_LPM_ASSERT declared=0, payload all-zero</c>.
-    /// <para>
-    /// After clearing <c>_zcActive</c>, a small race window remains where
-    /// the reader bumped <c>_deferredReadIdxTarget</c> with
-    /// <c>_zcActive=true</c> still observed but our publish happened with
-    /// the older snapshot. We catch that by re-reading and re-publishing
-    /// in a loop until <c>_deferredReadIdxTarget</c> is fully reflected
-    /// in <c>header.ReadIdx</c>. Once <c>_zcActive</c> is false, no further
-    /// bumps can occur (reader's <see cref="CommitReadRaw"/> goes to the
-    /// CAS path), so the loop terminates after at most one extra iteration.
-    /// </para>
-    /// </remarks>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    internal void EndZcReservation()
+    internal void EndZcReservation(ulong anchor)
     {
-        ref var header = ref GetHeader();
-        var target = Volatile.Read(ref _deferredReadIdxTarget);
-
-        // Phase 1: publish target while _zcActive is still true. Any concurrent
-        // reader-thread CommitReadRaw still sees _zcActive=true and stays on
-        // the deferred path, which only bumps _deferredReadIdxTarget — never
-        // touches header.ReadIdx. So our CAS here is uncontended on the
-        // reader-thread side; only cross-process EndZcReservation-on-the-other-
-        // side could compete (impossible: ZC is per-direction).
-        PublishTarget(ref header, target);
-
-        // Phase 2: drop the active flag. From this point the reader thread
-        // will route future CommitReadRaw calls through the CAS path. A frame
-        // whose baseCommitReadIdx was captured before our publish has
-        // newReadIdx <= target and is a no-op (CAS sees current >= newReadIdx).
-        Volatile.Write(ref _zcActive, false);
-
-        // Phase 3: catch the small window where the reader bumped
-        // _deferredReadIdxTarget after our Volatile.Read(target) above but
-        // before Volatile.Write(_zcActive=false). Such a bump would have been
-        // routed to the deferred path (reader saw _zcActive=true) and is
-        // therefore NOT reflected in header.ReadIdx yet. Publish it now.
-        var refreshed = Volatile.Read(ref _deferredReadIdxTarget);
-        if (refreshed > target)
+        if (anchor == NoHold
+            || Interlocked.CompareExchange(ref _holdBase, NoHold, anchor) != anchor)
         {
-            PublishTarget(ref header, refreshed);
+            return;
         }
-
-        SignalSpaceAvailability(ref header);
+        if (_localClosed)
+        {
+            return;
+        }
+        ref var header = ref GetHeader();
+        var committed = Volatile.Read(ref _committedReadIdx);
+        var hold = Volatile.Read(ref _holdBase);
+        if (PublishTarget(ref header, committed < hold ? committed : hold))
+        {
+            SignalSpaceAvailability(ref header);
+        }
     }
 
+    /// <summary>Ends the active hold, whatever its anchor (tests).</summary>
+    internal void EndZcReservation() => EndZcReservation(Volatile.Read(ref _holdBase));
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static void PublishTarget(ref RingHeader header, ulong target)
+    private static bool PublishTarget(ref RingHeader header, ulong target)
     {
         while (true)
         {
             var current = Volatile.Read(ref header.ReadIdx);
-            if (target <= current) return;
+            if (target <= current) return false;
             if (Interlocked.CompareExchange(ref header.ReadIdx, target, current) == current)
-                return;
+                return true;
+        }
+    }
+
+    /// <summary>
+    /// Wraps <paramref name="memory"/> (ring bytes under the active hold) as a
+    /// zero-copy view. Reader thread only; the caller has already added the
+    /// view's bytes to <see cref="SpeculativeReservedBytes"/>.
+    /// </summary>
+    internal ZcView CreateZcView(ReadOnlyMemory<byte> memory, int reservedBytes)
+    {
+        Interlocked.Increment(ref _zcOutstanding);
+        var view = new ZcView(this, memory, reservedBytes, Volatile.Read(ref _holdBase));
+        if (_zcViews.Count >= 16)
+        {
+            _zcViews.RemoveAll(static v => !v.IsUntouched);
+        }
+        _zcViews.Add(view);
+        return view;
+    }
+
+    /// <summary>
+    /// A view's bytes are no longer needed (consumed, copied out, or
+    /// dropped): give them back and, once the last view is gone after the
+    /// ring was retired, run the deferred unmap.
+    /// </summary>
+    internal void ReleaseZcView(ZcView view)
+    {
+        var remaining = Interlocked.Add(ref SpeculativeReservedBytes, -view.ReservedBytes);
+        if (remaining == 0 && !IsChainOpen)
+        {
+            EndZcReservation(view.Anchor);
+        }
+        if (Interlocked.Decrement(ref _zcOutstanding) == 0)
+        {
+            RunZcDrainedCallback();
+        }
+    }
+
+    private void RunZcDrainedCallback()
+    {
+        var callback = Volatile.Read(ref _onZcDrained);
+        if (callback != null && Interlocked.CompareExchange(ref _onZcDrained, null, callback) == callback)
+        {
+            callback();
+        }
+    }
+
+    /// <summary>Views handed out and not yet released.</summary>
+    internal int OutstandingZcViews => Volatile.Read(ref _zcOutstanding);
+
+    /// <summary>
+    /// Runs <paramref name="onDrained"/> once no view of this ring is
+    /// outstanding: now, or when the last one is released. Used to unmap the
+    /// segment only after every consumer is done with its bytes.
+    /// </summary>
+    internal void WhenZcViewsReleased(Action onDrained)
+    {
+        Interlocked.Exchange(ref _onZcDrained, onDrained);
+        if (Volatile.Read(ref _zcOutstanding) == 0)
+        {
+            RunZcDrainedCallback();
+        }
+    }
+
+    /// <summary>
+    /// Copies out every view no consumer has touched yet, so the hold can end
+    /// (reader thread, or the disposer once the reader is gone).
+    /// </summary>
+    internal void DetachUntouchedZcViews()
+    {
+        foreach (var view in _zcViews)
+        {
+            view.TryDetach();
+        }
+        _zcViews.Clear();
+    }
+
+    private bool HasUntouchedZcViews()
+    {
+        foreach (var view in _zcViews)
+        {
+            if (view.IsUntouched) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The reader waited <see cref="ZcIdleDetachAfter"/> for data while a
+    /// hold was active. Whatever pins the hold is either a consumer that never
+    /// started on its view (copy it out) or a chain whose stream is gone (the
+    /// codec closes it).
+    /// </summary>
+    private void OnReaderIdleWhileHeld()
+    {
+        ReaderIdleWhileHeld?.Invoke();
+        if (!IsChainOpen)
+        {
+            DetachUntouchedZcViews();
         }
     }
 
@@ -652,8 +727,7 @@ public sealed class ShmRing : IDisposable
     /// optimisation that self-disables under sustained pressure.</para>
     /// <para><b>At-most-one-ZC</b>: <see cref="SpeculativeReservedBytes"/> ==
     /// 0 enforces a single ZC payload in flight per ring. The deferred-publish
-    /// protocol assumes a single producer of bumps to
-    /// <see cref="_deferredReadIdxTarget"/>; multiple concurrent ZC frames
+    /// protocol has one hold (one anchor) per ring; multiple concurrent ZC frames
     /// would require multi-producer ordering not yet implemented.</para>
     /// </remarks>
     internal bool IsSpeculativeZcEligible(int payloadLength, bool contiguous)
@@ -680,13 +754,13 @@ public sealed class ShmRing : IDisposable
         // SpeculativeReservedBytes == 0, a chain anchor may still be
         // open (all currently-surfaced ZC chunks released but the chain
         // hasn't emitted its final chunk yet, so _chainOpen=true and
-        // _zcActive=true). Starting a single-frame ZC in that window
+        // the hold active). Starting a single-frame ZC in that window
         // would call BeginSingleFrameZcCommit and overwrite the still-
-        // active _deferredReadIdxTarget; the chain's subsequent commits
+        // active hold's anchor; the chain's subsequent commits
         // would land on a stale anchor. Refuse the single-frame ZC
         // path until the chain fully closes.
-        if (Volatile.Read(ref _zcActive)) return false;
-        if (Volatile.Read(ref _chainOpen)) return false;
+        if (Volatile.Read(ref _holdBase) != NoHold) return false;
+        if (Volatile.Read(ref _chainOpen) != 0) return false;
 
         // Back-pressure auto-degrade — see remarks.
         if (UsedBytesApprox() * 4 > _capacity * 3) return false;
@@ -802,15 +876,15 @@ public sealed class ShmRing : IDisposable
         // chain in that window would call BeginZcReservation and overwrite
         // the still-active deferred target. Refuse to start if either flag
         // is set; the next eligible request observes the cleared state.
-        if (Volatile.Read(ref _zcActive)) return false;
-        if (Volatile.Read(ref _chainOpen)) return false;
+        if (Volatile.Read(ref _holdBase) != NoHold) return false;
+        if (Volatile.Read(ref _chainOpen) != 0) return false;
 
         // Back-pressure auto-degrade — same gate as single-frame ZC.
         if (UsedBytesApprox() * 4 > _capacity * 3) return false;
 
         // Anti-deadlock: ensure the REMAINING chain body can actually fit
         // in the ring's currently-free space (2026-06-01 PR final review).
-        // Once the chain opens, _zcActive=true freezes header.ReadIdx for
+        // Once the chain opens, the hold freezes header.ReadIdx for
         // the entire LPM duration. The cross-process peer must keep
         // writing the remaining chunks; if they don't fit in current free
         // space, the peer blocks in WaitForSpace, the reader is parked
@@ -1332,6 +1406,20 @@ public sealed class ShmRing : IDisposable
             // index. <c>_pendingReadIdx</c> is the right semantic anchor:
             // the reader has already "claimed" everything up to it, and we
             // genuinely want to wait until NEW bytes arrive past that point.
+            // While a zero-copy hold is active and something can still be
+            // done about it (an untouched view to copy out, or a chain the
+            // codec may need to drop), wait in bounded slices: a hold nobody
+            // ends would otherwise stop the peer writer for good once it has
+            // written a ring past the anchor (finding lifetimes-06).
+            if (Volatile.Read(ref _holdBase) != NoHold && (IsChainOpen || HasUntouchedZcViews()))
+            {
+                if (!WaitForDataAfter(ref header, pendingIdx, cancellationToken, ZcIdleDetachAfter))
+                {
+                    OnReaderIdleWhileHeld();
+                }
+                continue;
+            }
+
             WaitForDataAfter(ref header, pendingIdx, cancellationToken);
         }
     }
@@ -1380,82 +1468,36 @@ public sealed class ShmRing : IDisposable
     }
 
     /// <summary>
-    /// Batched commit: advances ReadIdx by <paramref name="totalBytesConsumed"/>
-    /// from a saved base index. Used by ReadFramePayload to commit both header
-    /// and payload reads in a single shared-memory write, halving the per-frame
-    /// write traffic on the read path.
+    /// Commits <paramref name="totalBytesConsumed"/> more bytes, in reservation
+    /// order, and publishes them to <c>header.ReadIdx</c> unless a zero-copy
+    /// hold is active (then <see cref="EndZcReservation"/> publishes them).
     /// </summary>
     /// <remarks>
-    /// While a speculative ZC frame is in flight (<see cref="_zcActive"/>),
-    /// this DEFERS the actual <c>header.ReadIdx</c> advance: it just bumps
-    /// the local <see cref="_deferredReadIdxTarget"/>. The cross-process
-    /// writer keeps seeing the OLD <c>header.ReadIdx</c> (= the start of
-    /// the held ZC region), so its <c>used = writeIdx - readIdx</c> formula
-    /// correctly accounts for the held bytes without any shared-memory ZC
-    /// field. <see cref="EndZcReservation"/> publishes the deferred target
-    /// in one shot when the ZC payload is released.
+    /// Reader thread only. <paramref name="baseCommitReadIdx"/> is ignored:
+    /// it is the shared index at reservation time, which lags while a hold is
+    /// active, and committing against it lost bytes (finding lifetimes-02).
+    /// The reader-local committed index is exact because every reserved byte
+    /// is committed exactly once, in order.
     /// </remarks>
     internal void CommitReadRaw(ulong baseCommitReadIdx, int totalBytesConsumed)
     {
+        _ = baseCommitReadIdx;
         if (_localClosed || totalBytesConsumed == 0)
             return;
 
-        var newReadIdx = baseCommitReadIdx + (ulong)totalBytesConsumed;
-
-        // ZC-active path: defer the shared-memory write; advance
-        // _deferredReadIdxTarget by the bytes the caller is committing.
-        //
-        // CRITICAL: we use ADDITIVE accumulation here (target += bytes), not
-        // the absolute (baseCommitReadIdx + bytes) formula used in the
-        // non-deferred branch. Reason: while ZC is active, header.ReadIdx is
-        // FROZEN at the ZC frame's start (= baseZc). Every subsequent
-        // ReserveRead call captures the STALE header.ReadIdx as its
-        // baseCommitReadIdx (= baseZc). A naive (staleBase + perFrameBytes)
-        // formula yields a value at most ~one frame past baseZc — far behind
-        // the actual cumulative consumed position once several frames have
-        // been parsed. The previous max-tracking workaround
-        // (`if (newReadIdx > target)`) silently dropped these updates,
-        // causing two problems:
-        //   (1) RACE: EndZcReservation publishes a target that omits all
-        //       deferred frames after the ZC frame; if a CommitReadRaw on
-        //       the reader thread then sees _zcActive=false and races on the
-        //       CAS path with a stale base, header.ReadIdx can be set to a
-        //       value INSIDE the still-held ZC region (writer wraps onto
-        //       it → SHM_LPM_ASSERT declared=0, payload all-zero observed
-        //       under H2+SingleStream stress).
-        //   (2) LEAK: even without the race, ring space for deferred-and-
-        //       not-published frames is permanently lost from the writer's
-        //       view, accumulating with each ZC episode.
-        // Reader is single-threaded, so additive accumulation is race-free
-        // on the local field. The Volatile.Write/Read pair with EndZc's
-        // _zcActive flag transition guarantees EndZc sees the up-to-date
-        // value. After EndZc publishes and clears _zcActive, the next
-        // CommitReadRaw observes _zcActive=false, captures a fresh
-        // baseCommitReadIdx (= published target) on its NEXT ReserveRead,
-        // and resumes correct absolute-formula commits.
-        if (Volatile.Read(ref _zcActive))
+        var committed = _committedReadIdx + (ulong)totalBytesConsumed;
+        // Full fence: pairs with EndZcReservation's CAS (see _holdBase).
+        Interlocked.Exchange(ref _committedReadIdx, committed);
+        if (Volatile.Read(ref _holdBase) != NoHold)
         {
-            var bumped = Volatile.Read(ref _deferredReadIdxTarget) + (ulong)totalBytesConsumed;
-            Volatile.Write(ref _deferredReadIdxTarget, bumped);
             return;
         }
 
         ref var header = ref GetHeader();
-
-        // When ZeroCopyRead is active, multiple frames may share the same
-        // baseCommitReadIdx (the shared ReadIdx at reservation time) but
-        // their deferred Release calls arrive in arbitrary order.
-        // Use a CAS loop to ensure ReadIdx only moves forward — a later
-        // Release with an earlier baseCommitReadIdx must not regress it.
-        while (true)
+        if (PublishTarget(ref header, committed))
         {
-            var current = Volatile.Read(ref header.ReadIdx);
-            if (newReadIdx <= current)
-                return; // Already past this point — nothing to do.
-            if (Interlocked.CompareExchange(ref header.ReadIdx, newReadIdx, current) == current)
-                break;
+            SignalSpaceAvailability(ref header);
         }
-        SignalSpaceAvailability(ref header);
     }
 
     /// <summary>
@@ -1538,6 +1580,23 @@ public sealed class ShmRing : IDisposable
     {
         Close();
         _sync?.Dispose();
+    }
+
+    /// <summary>
+    /// After the segment's Closed flag is set: bump every sequence word of
+    /// this ring and signal, so a waiter parked on any of them rechecks its
+    /// Closed predicates (gRFC G3 "Closing is published the same way, and
+    /// MUST carry its own wake").
+    /// </summary>
+    internal void WakeAllWaiters()
+    {
+        ref var header = ref GetHeader();
+        Interlocked.Increment(ref header.DataSeq);
+        Interlocked.Increment(ref header.SpaceSeq);
+        Interlocked.Increment(ref header.ContigSeq);
+        _sync?.SignalData();
+        _sync?.SignalSpace();
+        _sync?.SignalContig();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1734,7 +1793,7 @@ public sealed class ShmRing : IDisposable
     /// <see cref="FramePayload.Release"/> advanced <c>header.ReadIdx</c> —
     /// degrading the SingleStreamMode/ZC perf path this PR aims to optimise.
     /// </remarks>
-    private void WaitForDataAfter(ref RingHeader header, ulong watermark, CancellationToken cancellationToken)
+    private bool WaitForDataAfter(ref RingHeader header, ulong watermark, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         // Dispose-race barrier: see WaitForSpace for the rationale
         // (outer wrap covers the pre-block spin path as well as the
@@ -1763,7 +1822,7 @@ public sealed class ShmRing : IDisposable
                             : spinLimit;
                         Volatile.Write(ref _dataSpinCutoff, Math.Max(ShmConstants.SpinIterationsMin, newCutoff));
                     }
-                    return;
+                    return true;
                 }
 
                 if (header.Closed != 0 || _localClosed)
@@ -1797,7 +1856,7 @@ public sealed class ShmRing : IDisposable
             var writeIdx = Volatile.Read(ref header.WriteIdx);
             if (writeIdx > watermark)
             {
-                return;
+                return true;
             }
 
             // Also check if closed to avoid missing close that happened between checks
@@ -1806,7 +1865,7 @@ public sealed class ShmRing : IDisposable
                 throw new RingClosedException();
             }
 
-            _sync?.WaitForData(seq, timeout: null, cancellationToken);
+            var signaled = _sync?.WaitForData(seq, timeout, cancellationToken) ?? true;
 
             // Dispose-race guard: if Close() set _localClosed while we
             // were blocked in the syscall, the shared header may be
@@ -1822,8 +1881,13 @@ public sealed class ShmRing : IDisposable
             var writeIdxPost = Volatile.Read(ref header.WriteIdx);
             if (writeIdxPost <= watermark)
             {
+                if (timeout != null && !signaled)
+                {
+                    return false; // timed out with no data
+                }
                 _sync?.RewakeLocal();
             }
+            return true;
         }
         finally
         {

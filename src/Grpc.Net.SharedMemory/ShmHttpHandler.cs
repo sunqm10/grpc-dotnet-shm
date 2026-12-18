@@ -69,7 +69,7 @@ public sealed class ShmHttpHandler : DelegatingHandler
         Segment ctlSegment;
         try
         {
-            ctlSegment = Segment.Open(ctlName);
+            ctlSegment = Segment.Open(ctlName, isControl: true, setupDeadline: null);
         }
         catch (FileNotFoundException)
         {
@@ -130,7 +130,8 @@ public sealed class ShmHttpHandler : DelegatingHandler
                         exchangeLock = null;
 
                         // Open the data segment
-                        var dataSegment = Segment.Open(dataSegmentName);
+                        var dataSegment = Segment.Open(dataSegmentName, isControl: false,
+                            setupDeadline: DateTime.UtcNow + TimeSpan.FromSeconds(30));
                         try
                         {
                             await dataSegment.WaitForServerAsync(cancellationToken).ConfigureAwait(false);

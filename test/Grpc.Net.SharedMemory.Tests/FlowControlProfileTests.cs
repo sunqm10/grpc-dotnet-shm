@@ -128,6 +128,46 @@ public class FlowControlProfileTests
             "--concurrency", "8", "--payload", "65536", "--seconds", "3", "--min-calls", "1");
     }
 
+    /// <summary>
+    /// ordering-flow-01: a server-streaming handler sends more than the window
+    /// holds, fire-and-forget, and returns; its stream leaves the stream map
+    /// while messages are parked for credit. Later messages used to be written
+    /// ahead of the parked ones, the parked ones were then dropped, and the
+    /// trailers still said OK: a reordered, truncated stream with status OK.
+    /// </summary>
+    [TestCase(true, TestName = "SmallWindow_ServerStreamHandlerReturnsEarly_AllMessagesInOrder(singleStream)")]
+    [TestCase(false, TestName = "SmallWindow_ServerStreamHandlerReturnsEarly_AllMessagesInOrder(multiplexed)")]
+    public void SmallWindow_ServerStreamHandlerReturnsEarly_AllMessagesInOrder(bool singleStream)
+    {
+        RunScenario("server-stream-early-return",
+            env: new() { ["SHM_INITIAL_WINDOW"] = FairWindow, ["SHM_FAIR_MAX_FRAME"] = null },
+            "--expect-window", FairWindow,
+            "--single-stream", singleStream.ToString(),
+            "--count", "200", "--payload", "32768");
+    }
+
+    /// <summary>
+    /// ordering-flow-02: with a 65,535-byte window and no frame cap, a small
+    /// message leaves some credit unacknowledged (the receiver returns credit
+    /// in quarter-window steps), and the next 64 KiB message's first frame
+    /// needed more credit than the window would ever show: a permanent hang.
+    /// Two 60,000-byte messages hung the same way under the whole-message
+    /// wait. A sender must send what the window allows.
+    /// </summary>
+    [TestCase("1024,65000,65000,1,65000", TestName = "SmallWindow_SmallThenLargeMessage_OnOneStream_Completes(mixed)")]
+    [TestCase("60000,60000,60000", TestName = "SmallWindow_SmallThenLargeMessage_OnOneStream_Completes(nearWindow)")]
+    public void SmallWindow_SmallThenLargeMessage_OnOneStream_Completes(string sizes)
+    {
+        foreach (var singleStream in new[] { false, true })
+        {
+            RunScenario("duplex-sequence",
+                env: new() { ["SHM_INITIAL_WINDOW"] = FairWindow, ["SHM_FAIR_MAX_FRAME"] = null },
+                "--expect-window", FairWindow,
+                "--single-stream", singleStream.ToString(),
+                "--sizes", sizes);
+        }
+    }
+
     internal static string RunScenario(string scenario, Dictionary<string, string?> env, params string[] args)
     {
         var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
@@ -156,6 +196,13 @@ public class FlowControlProfileTests
         foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("SHM_", StringComparison.Ordinal)).ToList())
         {
             psi.Environment.Remove(key);
+        }
+        // Except the wake mechanism: the suite runs once per mechanism
+        // (SHM_EVENTFD_WAKE=0 for the futex fallback on Linux), and the
+        // scenarios must run under the same one.
+        if (Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE") is { } wake && !env.ContainsKey("SHM_EVENTFD_WAKE"))
+        {
+            psi.Environment["SHM_EVENTFD_WAKE"] = wake;
         }
         foreach (var (key, value) in env)
         {

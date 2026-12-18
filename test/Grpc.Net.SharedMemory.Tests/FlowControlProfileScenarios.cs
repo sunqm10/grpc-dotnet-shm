@@ -67,6 +67,7 @@ public static class FlowControlProfileScenarios
         try
         {
             var options = ParseOptions(args, i + 2);
+            s_serverInChildProcess = Bool(options, "server-process");
             Console.WriteLine($"PROFILE window={ShmConstants.InitialWindowSize} fairMaxFrame={ShmConstants.FairMaxFramePayload} ringSpin={ShmConstants.RingSpinIterationsOverride}");
             if (options.TryGetValue("expect-window", out var w) && ShmConstants.InitialWindowSize != int.Parse(w))
             {
@@ -79,6 +80,9 @@ public static class FlowControlProfileScenarios
                 "concurrent-unary" => ConcurrentUnaryAsync(options).GetAwaiter().GetResult(),
                 "dispose-midflight" => DisposeMidflightAsync(options).GetAwaiter().GetResult(),
                 "dial" => DialAsync(options).GetAwaiter().GetResult(),
+                "server-stream-early-return" => ServerStreamEarlyReturnAsync(options).GetAwaiter().GetResult(),
+                "duplex-sequence" => DuplexSequenceAsync(options).GetAwaiter().GetResult(),
+                "serve" => ServeAsync(options).GetAwaiter().GetResult(),
                 "profile" => ExitOk, // just the PROFILE line
                 var other => throw new ArgumentException($"unknown scenario '{other}'"),
             };
@@ -123,6 +127,12 @@ public static class FlowControlProfileScenarios
     private static readonly Method<BytesValue, BytesValue> s_echo =
         new(MethodType.Unary, "test.FlowControlProfile", "Echo", s_marshaller, s_marshaller);
 
+    private static readonly Method<BytesValue, BytesValue> s_stream =
+        new(MethodType.ServerStreaming, "test.FlowControlProfile", "Stream", s_marshaller, s_marshaller);
+
+    private static readonly Method<BytesValue, BytesValue> s_duplex =
+        new(MethodType.DuplexStreaming, "test.FlowControlProfile", "Duplex", s_marshaller, s_marshaller);
+
     internal sealed class Endpoint : IAsyncDisposable
     {
         public required string Name { get; init; }
@@ -130,12 +140,20 @@ public static class FlowControlProfileScenarios
         public required CancellationTokenSource ServerCts { get; init; }
         public required Task ServerTask { get; init; }
 
+        /// <summary>The server's own process (--server-process), if any.</summary>
+        public ServerProcess? Child { get; init; }
+
         private int _disposed;
 
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
+                return;
+            }
+            if (Child != null)
+            {
+                await Child.DisposeAsync();
                 return;
             }
             ServerCts.Cancel();
@@ -147,32 +165,195 @@ public static class FlowControlProfileScenarios
         }
     }
 
+    private static bool s_serverInChildProcess;
+
     internal static async Task<Endpoint> StartServerAsync(bool singleStream)
     {
         var name = $"fcprofile_{Guid.NewGuid():N}";
         Segment.TryRemoveSegment(name);
         Segment.TryRemoveSegment(name + "_ctl");
-        var server = new ShmGrpcServer(name, singleStreamMode: singleStream,
+        if (s_serverInChildProcess)
+        {
+            // The server in a process of its own, with this process's
+            // environment: the client then receives the eventfd pair over
+            // SCM_RIGHTS, as separate deployments do.
+            var child = await ServerProcess.StartAsync(name, singleStream);
+            return new Endpoint
+            {
+                Name = name, Server = null!, ServerCts = new CancellationTokenSource(),
+                ServerTask = Task.CompletedTask, Child = child,
+            };
+        }
+        var (server, cts, task) = StartServer(name, singleStream, maxStreams: 100);
+        await WaitForControlSegmentAsync(name);
+        return new Endpoint { Name = name, Server = server, ServerCts = cts, ServerTask = task };
+    }
+
+    internal static (ShmGrpcServer Server, CancellationTokenSource Cts, Task Task) StartServer(string name, bool singleStream, uint maxStreams)
+    {
+        var server = new ShmGrpcServer(name, maxStreams: maxStreams, singleStreamMode: singleStream,
             maxReceiveMessageSize: 64 * 1024 * 1024);
         server.MapUnary<BytesValue, BytesValue>("/test.FlowControlProfile/Echo",
             (req, _) => Task.FromResult(new BytesValue { Value = req.Value }));
+        // Request: 8 bytes, count and size (big endian). Writes count messages
+        // of size bytes, each starting with its index, and returns at once:
+        // the sends are fire-and-forget, so the handler finishes (and its
+        // stream is disposed) long before they are all on the wire.
+        server.MapServerStreaming<BytesValue, BytesValue>("/test.FlowControlProfile/Stream", async (req, writer, _) =>
+        {
+            var count = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(req.Value.Span);
+            var size = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(req.Value.Span.Slice(4));
+            for (var k = 0; k < count; k++)
+            {
+                var bytes = Payload(size, k).Value.ToByteArray();
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(bytes, k);
+                await writer.WriteAsync(new BytesValue { Value = ByteString.CopyFrom(bytes) });
+            }
+        });
+        server.MapDuplexStreaming<BytesValue, BytesValue>("/test.FlowControlProfile/Duplex", async (requests, writer, _) =>
+        {
+            await foreach (var r in requests.ReadAllAsync())
+            {
+                await writer.WriteAsync(new BytesValue { Value = r.Value });
+            }
+        });
         var cts = new CancellationTokenSource();
         var task = Task.Run(() => server.RunAsync(cts.Token));
+        return (server, cts, task);
+    }
 
+    internal static async Task WaitForControlSegmentAsync(string name)
+    {
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (true)
         {
             try
             {
                 using var _ = Segment.OpenControlSegment(name);
-                break;
+                return;
             }
-            catch (FileNotFoundException) when (DateTime.UtcNow < deadline)
+            catch (Exception ex) when ((ex is FileNotFoundException || ex is InvalidDataException) && DateTime.UtcNow < deadline)
             {
+                // Not created yet, or created but not yet sized.
                 await Task.Delay(10);
             }
         }
-        return new Endpoint { Name = name, Server = server, ServerCts = cts, ServerTask = task };
+    }
+
+    /// <summary>
+    /// Hosts the test server in this process for another process to call:
+    /// prints READY once listening; on a "wake" line prints
+    /// "WAKE m1,m2,..." (each server connection's wake mechanism); stops on
+    /// end of input or a "stop" line.
+    /// </summary>
+    private static async Task<int> ServeAsync(Dictionary<string, string> o)
+    {
+        var name = o["segment"];
+        var (server, cts, task) = StartServer(name, Bool(o, "single-stream"), (uint)Int(o, "max-streams", 100));
+        await WaitForControlSegmentAsync(name);
+        Console.WriteLine("READY");
+        string? line;
+        while ((line = await Task.Run(Console.ReadLine)) != null && line != "stop")
+        {
+            if (line == "wake")
+            {
+                Console.WriteLine("WAKE " + string.Join(",", ServerWakeMechanisms(server)));
+            }
+        }
+        cts.Cancel();
+        try { await task.WaitAsync(TimeSpan.FromSeconds(10)); } catch { }
+        await server.DisposeAsync();
+        Console.WriteLine("STOPPED");
+        return ExitOk;
+    }
+
+    internal static IEnumerable<string> ServerWakeMechanisms(ShmGrpcServer server)
+    {
+        const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var listener = typeof(ShmGrpcServer).GetField("_listener", F)!.GetValue(server);
+        if (listener == null) return Array.Empty<string>();
+        var map = (System.Collections.Concurrent.ConcurrentDictionary<string, ShmConnection>)
+            listener.GetType().GetField("_activeConnections", F)!.GetValue(listener)!;
+        return map.Values.Select(c => c.WakeMechanism).ToList();
+    }
+
+    /// <summary>A test server running in a child process (the "serve" scenario).</summary>
+    internal sealed class ServerProcess : IAsyncDisposable
+    {
+        private readonly Process _process;
+        private readonly System.Threading.Channels.Channel<string> _lines =
+            System.Threading.Channels.Channel.CreateUnbounded<string>();
+
+        private ServerProcess(Process process)
+        {
+            _process = process;
+            _process.OutputDataReceived += (_, e) =>
+            {
+                if (e.Data != null) _lines.Writer.TryWrite(e.Data);
+            };
+        }
+
+        public static async Task<ServerProcess> StartAsync(string segment, bool singleStream, int maxStreams = 100)
+        {
+            var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+            if (string.IsNullOrEmpty(host) || !File.Exists(host))
+            {
+                host = Process.GetCurrentProcess().MainModule?.FileName ?? "dotnet";
+            }
+            var psi = new ProcessStartInfo(host)
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            };
+            foreach (var a in new[] { "exec", typeof(FlowControlProfileScenarios).Assembly.Location, ScenarioArg, "serve",
+                "--segment", segment, "--single-stream", singleStream.ToString(), "--max-streams", maxStreams.ToString() })
+            {
+                psi.ArgumentList.Add(a);
+            }
+            var server = new ServerProcess(Process.Start(psi)!);
+            server._process.BeginOutputReadLine();
+            await server.ExpectAsync("READY", TimeSpan.FromSeconds(30));
+            return server;
+        }
+
+        private async Task<string> ExpectAsync(string prefix, TimeSpan timeout)
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            while (true)
+            {
+                var line = await _lines.Reader.ReadAsync(cts.Token);
+                if (line.StartsWith(prefix, StringComparison.Ordinal)) return line;
+            }
+        }
+
+        /// <summary>The wake mechanism of each of the server's connections.</summary>
+        public async Task<string[]> WakeMechanismsAsync()
+        {
+            await _process.StandardInput.WriteLineAsync("wake");
+            await _process.StandardInput.FlushAsync();
+            var line = await ExpectAsync("WAKE", TimeSpan.FromSeconds(10));
+            return line.Length > 5 ? line.Substring(5).Split(',', StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>();
+        }
+
+        /// <summary>Shuts the server down in order (GOAWAY, then close) and waits for it.</summary>
+        public async Task StopAsync()
+        {
+            try
+            {
+                await _process.StandardInput.WriteLineAsync("stop");
+                await _process.StandardInput.FlushAsync();
+            }
+            catch { /* already gone */ }
+            try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20)); }
+            catch (TimeoutException) { _process.Kill(entireProcessTree: true); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (!_process.HasExited) await StopAsync();
+            _process.Dispose();
+        }
     }
 
     private static (ShmControlHandler Handler, GrpcChannel Channel) Connect(string name, bool singleStream, int maxConnections = 0)
@@ -356,6 +537,99 @@ public static class FlowControlProfileScenarios
             return ExitFailed;
         }
         Console.WriteLine($"OK calls={calls} capacityRetries={Interlocked.Read(ref capacityRetries)}");
+        return ExitOk;
+    }
+
+    /// <summary>
+    /// One server-streaming call whose handler writes --count messages of
+    /// --payload bytes fire-and-forget and returns. Every message must arrive,
+    /// in order, before an OK status.
+    /// </summary>
+    private static async Task<int> ServerStreamEarlyReturnAsync(Dictionary<string, string> o)
+    {
+        var singleStream = Bool(o, "single-stream");
+        var count = Int(o, "count", 200);
+        var size = Int(o, "payload", 32 * 1024);
+        var timeout = TimeSpan.FromSeconds(Int(o, "call-timeout-s", 30));
+
+        await using var endpoint = await StartServerAsync(singleStream);
+        var (handler, channel) = Connect(endpoint.Name, singleStream);
+        using var _h = handler;
+        using var _c = channel;
+        var request = new byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(request, count);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(request.AsSpan(4), size);
+        using var call = channel.CreateCallInvoker().AsyncServerStreamingCall(s_stream, null,
+            new CallOptions(deadline: DateTime.UtcNow + timeout), new BytesValue { Value = ByteString.CopyFrom(request) });
+        var received = 0;
+        try
+        {
+            while (await call.ResponseStream.MoveNext(CancellationToken.None))
+            {
+                var m = call.ResponseStream.Current.Value.Span;
+                var index = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(m);
+                if (index != received || m.Length != size)
+                {
+                    Console.WriteLine($"FAIL message {received}: got index {index}, {m.Length} bytes");
+                    return ExitFailed;
+                }
+                received++;
+            }
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
+        {
+            Console.WriteLine($"FAIL hung after {received} of {count} messages");
+            return ExitHung;
+        }
+        if (call.GetStatus().StatusCode != StatusCode.OK || received != count)
+        {
+            Console.WriteLine($"FAIL status {call.GetStatus().StatusCode} after {received} of {count} messages");
+            return ExitFailed;
+        }
+        Console.WriteLine($"OK messages={received}");
+        return ExitOk;
+    }
+
+    /// <summary>
+    /// One duplex call echoing messages of the sizes in --sizes (comma
+    /// separated), one at a time. Each echo must arrive within the timeout.
+    /// </summary>
+    private static async Task<int> DuplexSequenceAsync(Dictionary<string, string> o)
+    {
+        var singleStream = Bool(o, "single-stream");
+        var sizes = o["sizes"].Split(',').Select(int.Parse).ToArray();
+        var timeout = TimeSpan.FromSeconds(Int(o, "call-timeout-s", 15));
+
+        await using var endpoint = await StartServerAsync(singleStream);
+        var (handler, channel) = Connect(endpoint.Name, singleStream);
+        using var _h = handler;
+        using var _c = channel;
+        using var call = channel.CreateCallInvoker().AsyncDuplexStreamingCall(s_duplex, null, new CallOptions());
+        for (var k = 0; k < sizes.Length; k++)
+        {
+            var message = Payload(sizes[k], k);
+            try
+            {
+                await call.RequestStream.WriteAsync(message).WaitAsync(timeout);
+                if (!await call.ResponseStream.MoveNext(CancellationToken.None).WaitAsync(timeout))
+                {
+                    Console.WriteLine($"FAIL stream ended before echo {k}");
+                    return ExitFailed;
+                }
+            }
+            catch (TimeoutException)
+            {
+                Console.WriteLine($"FAIL hung on message {k} ({sizes[k]} bytes) after {string.Join(",", sizes.Take(k))}");
+                return ExitHung;
+            }
+            if (!call.ResponseStream.Current.Value.Span.SequenceEqual(message.Value.Span))
+            {
+                Console.WriteLine($"FAIL echo {k} differs");
+                return ExitFailed;
+            }
+        }
+        await call.RequestStream.CompleteAsync();
+        Console.WriteLine($"OK messages={sizes.Length}");
         return ExitOk;
     }
 

@@ -135,7 +135,10 @@ public sealed class ShmControlHandler : HttpMessageHandler
         {
             try
             {
-                return await SendAttemptAsync(request, cancellationToken).ConfigureAwait(false);
+                // A retried call reached the front of the slot queue before
+                // it was refused: it goes back to the front, not the tail
+                // (finding ordering-flow-03).
+                return await SendAttemptAsync(request, cancellationToken, atQueueFront: attempt > 0).ConfigureAwait(false);
             }
             catch (Exception ex) when (attempt < s_refusedRetryBackoff.Length
                 && !cancellationToken.IsCancellationRequested
@@ -182,7 +185,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
                 || contentTypeName.StartsWith("WinHttpUnaryContent", StringComparison.Ordinal));
     }
 
-    private async Task<HttpResponseMessage> SendAttemptAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAttemptAsync(HttpRequestMessage request, CancellationToken cancellationToken, bool atQueueFront = false)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
 
@@ -194,7 +197,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
             // Try synchronous fast path first to avoid ValueTask→await overhead.
             if (!_pool.TryGetConnection(out var pooledConn))
             {
-                pooledConn = await _pool.GetConnectionAsync(cancellationToken).ConfigureAwait(false);
+                pooledConn = await _pool.GetConnectionAsync(cancellationToken, atQueueFront).ConfigureAwait(false);
             }
 
             try
@@ -474,13 +477,16 @@ public sealed class ShmControlHandler : HttpMessageHandler
     private async Task<ShmConnection> ConnectViaControlSegmentAsync(CancellationToken cancellationToken)
     {
         var ct = cancellationToken;
+        // The dial's setup budget (also bounds the data segment's eventfd
+        // handoff retries, see Segment.Open).
+        var setupDeadline = DateTime.UtcNow + _options.ConnectTimeout;
 
         // Open the control segment
         var ctlName = _baseName + ShmConstants.ControlSegmentSuffix;
         Segment ctlSegment;
         try
         {
-            ctlSegment = Segment.Open(ctlName);
+            ctlSegment = Segment.Open(ctlName, isControl: true, setupDeadline: null);
         }
         catch (FileNotFoundException)
         {
@@ -553,7 +559,7 @@ public sealed class ShmControlHandler : HttpMessageHandler
                         exchangeLock = null;
 
                         // Open the data segment
-                        var dataSegment = Segment.Open(dataSegmentName);
+                        var dataSegment = Segment.Open(dataSegmentName, isControl: false, setupDeadline);
                         try
                         {
                             await dataSegment.WaitForServerAsync(ct).ConfigureAwait(false);

@@ -624,6 +624,9 @@ public class Http2CodecTests
                 "Test sanity: payload must take the ZC path so the anchor is held.");
             Assert.That(ring.SpeculativeReservedBytes, Is.GreaterThan(0L),
                 "Test sanity: ZC anchor must be held while the FramePayload is in scope.");
+            // A consumer is working on the payload: the reader keeps the hold
+            // (an untouched view would be copied out after a few ms idle).
+            _ = fp.Memory;
 
             using var cts = new CancellationTokenSource();
             var worker = Task.Run(() =>

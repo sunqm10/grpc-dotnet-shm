@@ -1812,6 +1812,14 @@ public sealed class ShmGrpcServer : IAsyncDisposable
                             ? PooledProtoParser.ParseFrom<T>(protoSpan)
                             : _parser.ParseFrom(protoSpan);
 
+                        // The parsed message owns copies of its bytes: give
+                        // the frame back now instead of at the next MoveNext.
+                        // Holding a zero-copy request across the handler's
+                        // response write kept the ring's read index frozen
+                        // for a whole round trip (finding lifetimes-02).
+                        _previousFrame = default;
+                        frame.ReturnToPool();
+
                         var eosSingle = (frame.Flags & MessageFlags.EndStream) != 0;
                         if (eosSingle)
                         {

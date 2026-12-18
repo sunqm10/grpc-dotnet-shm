@@ -181,6 +181,102 @@ public class StreamLimitTests
         }
     }
 
+    private static int ServerSlotsInUse(ShmConnection server)
+        => (int)typeof(ShmConnection).GetField("_serverStreamCount", Private)!.GetValue(server)!;
+
+    /// <summary>
+    /// ordering-flow-03: the client's END_STREAM rides on its last message
+    /// (grpc-go does this, and so does the coalesced unary path). The server
+    /// never counted that as the client's half-close, so after sending its
+    /// trailers it still held the slot until the handler disposed the stream,
+    /// and the client's next stream was refused.
+    /// </summary>
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task EndStreamOnTheClientsMessage_ServerFreesSlotBeforeTrailers()
+    {
+        var name = $"grpc_test_{Guid.NewGuid():N}";
+        using var server = ShmConnection.CreateAsServer(name, ringCapacity: 64 * 1024, maxStreams: 1);
+        using var client = ShmConnection.ConnectAsClient(name);
+
+        var first = client.CreateStream();
+        await first.SendRequestHeadersAsync("/test/A", "localhost");
+        await first.SendMessageAndHalfCloseAsync(new byte[] { 0, 0, 0, 0, 1, 42 });
+        var serverFirst = (await server.AcceptStreamAsync())!;
+        await WaitUntilAsync(() => serverFirst.IsRemoteHalfClosed, "the server to see the client's END_STREAM");
+
+        await serverFirst.SendTrailersAsync(StatusCode.OK);
+        Assert.That(ServerSlotsInUse(server), Is.EqualTo(0), "the server still counts a closed stream");
+        await WaitUntilAsync(() => client.ActiveStreamCount == 0, "the client to read the trailers");
+
+        var second = client.CreateStream();
+        await second.SendRequestHeadersAsync("/test/B", "localhost");
+        var accepted = await server.AcceptStreamAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(accepted!.StreamId, Is.EqualTo(second.StreamId));
+        Assert.That(second.WasRefused, Is.False);
+    }
+
+    /// <summary>
+    /// ordering-flow-03: the server sends its trailers before the client's
+    /// END_STREAM arrives. The stream closes when that END_STREAM arrives
+    /// (RFC 7540 5.1.2), and its slot must be freed then, not when the handler
+    /// eventually disposes the stream.
+    /// </summary>
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task ClientEndStreamAfterServerTrailers_FreesTheSlot()
+    {
+        var name = $"grpc_test_{Guid.NewGuid():N}";
+        using var server = ShmConnection.CreateAsServer(name, ringCapacity: 64 * 1024, maxStreams: 1);
+        using var client = ShmConnection.ConnectAsClient(name);
+
+        var first = client.CreateStream();
+        await first.SendRequestHeadersAsync("/test/A", "localhost");
+        var serverFirst = (await server.AcceptStreamAsync())!;
+
+        await serverFirst.SendTrailersAsync(StatusCode.OK);
+        Assert.That(ServerSlotsInUse(server), Is.EqualTo(1), "half-closed (local): still counted");
+
+        await first.SendHalfCloseAsync();
+        await WaitUntilAsync(() => ServerSlotsInUse(server) == 0,
+            "the server to free the slot when the client's END_STREAM arrives");
+        GC.KeepAlive(serverFirst); // the handler still holds the stream, undisposed
+    }
+
+    /// <summary>
+    /// ordering-flow-03: a call refused with REFUSED_STREAM had already waited
+    /// its turn for a slot. Its retry used to queue again at the tail, behind
+    /// every caller that arrived meanwhile (about 900 at concurrency 1000).
+    /// </summary>
+    [Test]
+    [CancelAfter(30_000)]
+    public async Task RefusedRetry_QueuesAtTheFront()
+    {
+        var name = $"grpc_test_{Guid.NewGuid():N}";
+        using var server = ShmConnection.CreateAsServer(name, ringCapacity: 64 * 1024, maxStreams: 1);
+        await using var pool = new ShmConnectionPool(
+            new ShmClientTransportOptions { MaxConnectionCount = 1, ConnectTimeout = TimeSpan.FromSeconds(20) },
+            _ => Task.FromResult(ShmConnection.ConnectAsClient(name)));
+
+        var conn = await pool.GetConnectionAsync(CancellationToken.None);
+        var holder = conn.CreateStream(); // the only slot
+
+        var waiting = pool.GetConnectionAsync(CancellationToken.None).AsTask();
+        await WaitUntilAsync(() => PoolWaiters(pool) == 1, "the first caller to queue");
+        var retry = pool.GetConnectionAsync(CancellationToken.None, atQueueFront: true).AsTask();
+        await WaitUntilAsync(() => PoolWaiters(pool) == 2, "the retried call to queue");
+
+        holder.Dispose(); // one slot frees
+        var first = await Task.WhenAny(waiting, retry).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(first, Is.SameAs(retry), "the retried call must get the freed slot first");
+        Assert.That(waiting.IsCompleted, Is.False);
+        (await retry).CreateStream().Dispose();
+        await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private static int PoolWaiters(ShmConnectionPool pool)
+        => (int)typeof(ShmConnectionPool).GetField("_waiterCount", Private)!.GetValue(pool)!;
+
     private static async Task WaitUntilAsync(Func<bool> condition, string what)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);

@@ -56,6 +56,43 @@ public partial class LinuxDataSegWakerTests
     [System.Runtime.InteropServices.LibraryImport("libc", EntryPoint = "close")]
     private static partial int LibcClose(int fd);
 
+    /// <summary>
+    /// linux-paths-04: the eventfds are nonblocking (gRFC G3; Go creates them
+    /// so, and O_NONBLOCK survives SCM_RIGHTS), and a wait on one still
+    /// blocks: it used to read straight away, got EAGAIN on a nonblocking fd,
+    /// returned at once, and every ring wait became a busy loop.
+    /// </summary>
+    [Test]
+    public void Eventfds_AreNonblocking_AndAWaitStillBlocks()
+    {
+        var (a, b) = NewPair();
+        try
+        {
+            Assert.That(Fcntl(a.MyReadFd, 3 /* F_GETFL */, 0) & 0x800 /* O_NONBLOCK */, Is.Not.EqualTo(0));
+            var cpu = System.Diagnostics.Process.GetCurrentProcess().TotalProcessorTime;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var waited = Task.Run(() => a.Wait(TimeSpan.FromMilliseconds(300), CancellationToken.None));
+            Assert.That(waited.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(waited.Result, Is.EqualTo(0UL));
+            Assert.That(sw.ElapsedMilliseconds, Is.GreaterThanOrEqualTo(250), "the wait returned without blocking");
+            var spinner = Task.Run(() => a.Wait(null, CancellationToken.None));
+            Thread.Sleep(200);
+            Assert.That(spinner.IsCompleted, Is.False, "an untimed wait must block until woken");
+            b.Wake();
+            Assert.That(spinner.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(System.Diagnostics.Process.GetCurrentProcess().TotalProcessorTime - cpu,
+                Is.LessThan(TimeSpan.FromMilliseconds(300)), "waiting burned CPU");
+        }
+        finally
+        {
+            b.Dispose();
+            a.Dispose();
+        }
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("libc", EntryPoint = "fcntl")]
+    private static partial int Fcntl(int fd, int cmd, int arg);
+
     [Test]
     public void Wake_Then_Wait_Returns_DrainedCount()
     {
