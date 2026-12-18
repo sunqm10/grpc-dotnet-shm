@@ -1708,6 +1708,8 @@ public sealed class ShmRing : IDisposable
         // held ReadIdx back: the writer waited for ContigSeq signals
         // that never came because no further reads occurred.
         Interlocked.Increment(ref header.SpaceWaiters);
+        // Before the condition recheck below (see IRingSync.WaitToken).
+        var waitToken = _sync?.WaitToken ?? 0;
         try
         {
             var seq = Volatile.Read(ref header.SpaceSeq);
@@ -1720,7 +1722,7 @@ public sealed class ShmRing : IDisposable
                 return;
             }
 
-            _sync?.WaitForSpace(seq, timeout: null, cancellationToken);
+            _sync?.WaitForSpace(seq, waitToken, timeout: null, cancellationToken);
 
             // Dispose-race guard: if Close() set _localClosed while we
             // were blocked in the syscall, the shared header may be
@@ -1848,6 +1850,8 @@ public sealed class ShmRing : IDisposable
 
         // Block on sync primitive
         Interlocked.Increment(ref header.DataWaiters);
+        // Before the condition recheck below (see IRingSync.WaitToken).
+        var waitToken = _sync?.WaitToken ?? 0;
         try
         {
             var seq = Volatile.Read(ref header.DataSeq);
@@ -1865,7 +1869,7 @@ public sealed class ShmRing : IDisposable
                 throw new RingClosedException();
             }
 
-            var signaled = _sync?.WaitForData(seq, timeout, cancellationToken) ?? true;
+            var signaled = _sync?.WaitForData(seq, waitToken, timeout, cancellationToken) ?? true;
 
             // Dispose-race guard: if Close() set _localClosed while we
             // were blocked in the syscall, the shared header may be

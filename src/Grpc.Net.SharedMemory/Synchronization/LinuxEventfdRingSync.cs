@@ -77,14 +77,23 @@ internal sealed class LinuxEventfdRingSync : IRingSync
         _waker = waker;
     }
 
+    /// <summary>The waker's drain generation, taken before the caller rechecks its condition.</summary>
+    public long WaitToken => _waker.Generation;
+
     public bool WaitForData(uint expectedSeq, TimeSpan? timeout, CancellationToken cancellationToken)
-        => WaitGeneric(timeout, cancellationToken);
+        => WaitGeneric(_waker.Generation, timeout, cancellationToken);
 
     public bool WaitForSpace(uint expectedSeq, TimeSpan? timeout, CancellationToken cancellationToken)
-        => WaitGeneric(timeout, cancellationToken);
+        => WaitGeneric(_waker.Generation, timeout, cancellationToken);
 
     public bool WaitForContig(uint expectedSeq, TimeSpan? timeout, CancellationToken cancellationToken)
-        => WaitGeneric(timeout, cancellationToken);
+        => WaitGeneric(_waker.Generation, timeout, cancellationToken);
+
+    public bool WaitForData(uint expectedSeq, long waitToken, TimeSpan? timeout, CancellationToken cancellationToken)
+        => WaitGeneric(waitToken, timeout, cancellationToken);
+
+    public bool WaitForSpace(uint expectedSeq, long waitToken, TimeSpan? timeout, CancellationToken cancellationToken)
+        => WaitGeneric(waitToken, timeout, cancellationToken);
 
     public void SignalData() { if (s_diag) Interlocked.Increment(ref s_sigData); _waker.Wake(); }
     public void SignalSpace() { if (s_diag) Interlocked.Increment(ref s_sigSpace); _waker.Wake(); }
@@ -109,12 +118,14 @@ internal sealed class LinuxEventfdRingSync : IRingSync
     /// is actually present, so a solo parker never self-rewakes in a
     /// tight spin.
     /// </summary>
+    /// <summary>
+    /// No-op: every drain of the side's eventfd is broadcast to the other
+    /// waiters (LinuxDataSegWaker.Wait), so a wake meant for another waiter
+    /// is never lost, and re-signalling the shared fd would only bounce
+    /// between waiters whose conditions are both unmet.
+    /// </summary>
     public void RewakeLocal()
     {
-        if (_waker.Parkers > 0)
-        {
-            _waker.RewakeLocal();
-        }
     }
 
     public void Dispose()
@@ -123,34 +134,13 @@ internal sealed class LinuxEventfdRingSync : IRingSync
         // IRingSync instances that reference it.
     }
 
-    private bool WaitGeneric(TimeSpan? timeout, CancellationToken cancellationToken)
+    private bool WaitGeneric(long waitToken, TimeSpan? timeout, CancellationToken cancellationToken)
     {
         if (_waker.IsClosed) return false;
-
-        var drained = _waker.Wait(timeout, cancellationToken);
-        if (drained == 0)
-        {
-            return false; // close / timeout / cancellation / EBADF
-        }
-
-        // Layer-2 cascade: counter-mode eventfd coalesces multiple peer
-        // wakes into one drained read on our side. When n > 1, write
-        // ONE wake back to our own counter so the next same-side parker
-        // observes its edge. Capped at one rewake because production
-        // parker count is bounded by 2 (Go: maxSameSideParkers).
-        //
-        // The Layer-3 ("wrong parker") case — kernel woke us but our
-        // condition is unmet — is handled by ShmRing's outer
-        // seq-recheck loop calling <see cref="RewakeLocal"/> explicitly
-        // after its condition check. Doing it unconditionally here
-        // would burn a syscall on EVERY wake even when only one parker
-        // is present and the wake was correctly delivered.
-        if (drained > 1 && _waker.Parkers > 0)
-        {
-            _waker.RewakeLocal();
-        }
-
-        return true;
+        // 0: close, timeout or cancellation. A drain by any waiter of this
+        // side is broadcast to the others (LinuxDataSegWaker.Wait), which
+        // replaces the old re-wake cascades.
+        return _waker.Wait(waitToken, timeout, cancellationToken) != 0;
     }
 }
 

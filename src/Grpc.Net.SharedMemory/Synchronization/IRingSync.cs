@@ -92,6 +92,23 @@ public interface IRingSync : IDisposable
     void RewakeLocal() { }
 
     /// <summary>
+    /// A token a waiter takes BEFORE it rechecks its condition and passes to
+    /// the token overloads of the waits: a wake that arrives between that
+    /// recheck and the block is then never lost, even when another waiter of
+    /// the same side consumes it (the eventfd sync shares one fd per side).
+    /// 0 for primitives whose waits compare the sequence word themselves.
+    /// </summary>
+    long WaitToken => 0;
+
+    /// <summary><see cref="WaitForData(uint, TimeSpan?, CancellationToken)"/> with a <see cref="WaitToken"/>.</summary>
+    bool WaitForData(uint expectedSeq, long waitToken, TimeSpan? timeout, CancellationToken cancellationToken)
+        => WaitForData(expectedSeq, timeout, cancellationToken);
+
+    /// <summary><see cref="WaitForSpace(uint, TimeSpan?, CancellationToken)"/> with a <see cref="WaitToken"/>.</summary>
+    bool WaitForSpace(uint expectedSeq, long waitToken, TimeSpan? timeout, CancellationToken cancellationToken)
+        => WaitForSpace(expectedSeq, timeout, cancellationToken);
+
+    /// <summary>
     /// Atomically signal "new data is available" on the peer's wake
     /// primitive AND wait on a local kernel event for "more work" on
     /// this side. Used by the writer-loop hot path to collapse the

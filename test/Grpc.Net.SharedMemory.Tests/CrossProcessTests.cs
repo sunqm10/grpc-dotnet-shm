@@ -205,6 +205,27 @@ public class CrossProcessTests
     }
 
     /// <summary>
+    /// A side's reader (waiting for data) and writer (waiting for ring space)
+    /// share one eventfd. A peer update that satisfied both, drained by the
+    /// reader just after the writer had checked its condition, left the
+    /// writer asleep for good: forwarding only "when my own condition is
+    /// unmet" missed it (the Go implementation hit this in its round-4 Linux
+    /// gate: 1 MiB ring, 32 streaming calls, 8 KiB and 400 KiB messages).
+    /// Every drain is now broadcast to the side's other waiters.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SharedWake_ReaderAndBlockedWriters_NoLostWake(bool serverProcess)
+    {
+        for (var round = 0; round < 3; round++)
+        {
+            FlowControlProfileTests.RunScenario("duplex-heavy", env: new(),
+                "--concurrency", "32", "--sizes", "8192,409600", "--seconds", "5",
+                "--ring-bytes", (1024 * 1024).ToString(), "--server-process", serverProcess.ToString());
+        }
+    }
+
+    /// <summary>
     /// linux-paths-01 / conformance-control-segment-eventfd: the control
     /// segment uses the shared-word futex path and exchanges no eventfds
     /// (gRFC G3), whatever the data segments use. With eventfds enabled it

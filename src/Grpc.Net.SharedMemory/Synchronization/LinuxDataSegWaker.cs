@@ -185,6 +185,119 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
     /// <returns>Drained counter value, or 0 on close / cancellation /
     /// timeout / read error.</returns>
     public ulong Wait(TimeSpan? timeout, CancellationToken cancellationToken)
+        => Wait(Generation, timeout, cancellationToken);
+
+    // ----- One poller per side, wakes broadcast in process -----
+    //
+    // Both rings of a side share this eventfd, so a reader waiting for data
+    // and a writer waiting for space can park on it at once. One peer wake
+    // may satisfy both (or two wakes coalesce in the counter), and whoever
+    // drains it returns; forwarding only "when my own condition is unmet"
+    // let the other sleep forever if it had checked its condition just
+    // before the peer's update and blocked just after the drain (the lost
+    // wake the Go implementation hit in its round-4 Linux gate). Now only one
+    // thread per side polls the fd; every drain bumps Generation and wakes
+    // the threads waiting in process, which recheck their conditions. A
+    // waiter takes its token (Generation) before it checks its condition, so
+    // a drain after that check is never missed.
+    private long _generation;
+    private int _pollerActive;
+    private int _localWaiters;
+    private readonly object _localLock = new();
+
+    /// <summary>Bumped by every drain of this side's eventfd.</summary>
+    public long Generation => Volatile.Read(ref _generation);
+
+    private void BroadcastWake()
+    {
+        Interlocked.Increment(ref _generation);
+        if (Volatile.Read(ref _localWaiters) > 0)
+        {
+            lock (_localLock)
+            {
+                Monitor.PulseAll(_localLock);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits until this side's eventfd is drained after the token
+    /// <paramref name="sinceGeneration"/> was taken (by this thread, or by
+    /// another waiter that broadcasts it), the waker is closed, the token is
+    /// cancelled, or the timeout passes. Returns the drained count (1 when
+    /// another thread drained it), 0 otherwise.
+    /// </summary>
+    public ulong Wait(long sinceGeneration, TimeSpan? timeout, CancellationToken cancellationToken)
+    {
+        long deadline = timeout.HasValue && timeout.Value < TimeSpan.MaxValue
+            ? Environment.TickCount64 + (long)Math.Max(0, timeout.Value.TotalMilliseconds)
+            : long.MaxValue;
+        while (true)
+        {
+            if (Volatile.Read(ref _closed) != 0 || cancellationToken.IsCancellationRequested) return 0;
+            if (Volatile.Read(ref _generation) != sinceGeneration) return 1;
+            var remainingMs = deadline == long.MaxValue ? -1 : deadline - Environment.TickCount64;
+            if (deadline != long.MaxValue && remainingMs <= 0) return 0;
+
+            if (Interlocked.CompareExchange(ref _pollerActive, 1, 0) == 0)
+            {
+                ulong drained;
+                try
+                {
+                    if (Volatile.Read(ref _generation) != sinceGeneration) return 1;
+                    drained = PollAndDrain(remainingMs < 0 ? null : TimeSpan.FromMilliseconds(remainingMs), cancellationToken);
+                    if (drained > 0)
+                    {
+                        BroadcastWake();
+                    }
+                }
+                finally
+                {
+                    // Hand the poller role on: a thread waiting in process
+                    // re-evaluates and one of them polls next.
+                    Interlocked.Exchange(ref _pollerActive, 0);
+                    if (Volatile.Read(ref _localWaiters) > 0)
+                    {
+                        lock (_localLock)
+                        {
+                            Monitor.PulseAll(_localLock);
+                        }
+                    }
+                }
+                // A drain was broadcast above even if it was the close or
+                // cancellation write: it may have carried a peer wake too.
+                if (Volatile.Read(ref _closed) != 0 || cancellationToken.IsCancellationRequested) return 0;
+                if (drained > 0) return drained;
+                // Timeout or an EAGAIN read: loop.
+                continue;
+            }
+
+            lock (_localLock)
+            {
+                Interlocked.Increment(ref _localWaiters);
+                try
+                {
+                    while (Volatile.Read(ref _pollerActive) != 0
+                        && Volatile.Read(ref _generation) == sinceGeneration
+                        && Volatile.Read(ref _closed) == 0
+                        && !cancellationToken.IsCancellationRequested)
+                    {
+                        var waitMs = deadline == long.MaxValue ? 50 : Math.Min(50, deadline - Environment.TickCount64);
+                        if (waitMs <= 0) break;
+                        // 50 ms slices: cancellation and close are also
+                        // rechecked without a dedicated wake.
+                        Monitor.Wait(_localLock, (int)waitMs);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _localWaiters);
+                }
+            }
+        }
+    }
+
+    private ulong PollAndDrain(TimeSpan? timeout, CancellationToken cancellationToken)
     {
         // Hot-path order matters: the fast "already cancelled / closed"
         // checks come first to avoid the Interlocked-increment / CT
@@ -240,10 +353,10 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
                 Interlocked.Add(ref s_waitReadCounterUs, us);
             }
 
-            // Post-read recheck: turn shutdown / CT writes into a 0
-            // return so the caller's ring loop bails out promptly.
-            if (Volatile.Read(ref _closed) != 0) return 0;
-            if (cancellationToken.IsCancellationRequested) return 0;
+            // No post-read close / cancellation check: the count drained
+            // may include a peer wake, which must still be broadcast to the
+            // other waiters of this side. The caller's ring loop rechecks
+            // close and cancellation itself.
 
             // Drained LE uint64 == accumulated wake count since last
             // read. With counter-mode eventfd, multiple peer Wakes
@@ -264,6 +377,10 @@ internal sealed partial class LinuxDataSegWaker : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        lock (_localLock)
+        {
+            Monitor.PulseAll(_localLock);
+        }
 
         // Wake any parked reader so they observe the closed flag and
         // return 0. Multiple in-flight Wakes / Disposes only ever
