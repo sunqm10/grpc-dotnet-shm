@@ -1,27 +1,34 @@
 {
-  "_comment": "SHM transport presets for run_g3_matrix.sh --shm-profile. A preset is the exact set of SHM_* variables a run may have (any other SHM_* variable is refused) plus the cells it measures. Read by run_g3_matrix.sh, run_official_harness.py and ringbench; each results file records the preset as shm_profile.",
+  "_comment": "SHM transport presets for run_g3_matrix.sh --shm-profile. A preset is the exact set of SHM_* variables a run may have (any other SHM_* variable is refused) plus the cells it measures. wake_mechanism is the wake primitive the preset configures per OS (recorded as wake.configured / spin.wake_mechanism; on Linux the observed mechanism is read back per repetition and an eventfd preset FAILS a repetition that fell back to futex). Read by run_g3_matrix.sh, run_official_harness.py and ringbench; each results file records the preset as shm_profile.",
   "default": {
     "env": {},
     "in_shm_h2_profile": true,
-    "description": "Library defaults (no spin on either OS), the gRFC SHM/H2-1 profile. The full matrix."
+    "wake_mechanism": { "linux": "eventfd", "windows": "windows-named-event" },
+    "description": "Library defaults, the gRFC SHM/H2-1 profile: eventfd wake on Linux (the gRFC's primary Linux mechanism), named events on Windows, no pre-wait spin on either OS. The full matrix."
   },
-  "spin": {
-    "env": { "SHM_FUTEX_SPIN_ITERATIONS": "adaptive" },
+  "futex": {
+    "env": { "SHM_EVENTFD_WAKE": "0" },
     "in_shm_h2_profile": true,
-    "description": "For comparison only: the ring's adaptive pre-wait spin (2000-10000 iterations), the Linux default before it became no spin. It only runs with the Linux futex wait; on Windows this preset measures the same code as default.",
+    "wake_mechanism": { "linux": "futex" },
+    "description": "For comparison only: the Linux futex wake fallback (SHM_EVENTFD_WAKE=0) instead of eventfd, no pre-wait spin.",
+    "os": ["linux"],
     "concurrency": [1, 10, 100],
     "payloads": [1, 1024, 16384, 65536]
   },
-  "eventfd": {
-    "env": { "SHM_EVENTFD_WAKE": "1" },
+  "spin": {
+    "env": { "SHM_EVENTFD_WAKE": "0", "SHM_FUTEX_SPIN_ITERATIONS": "adaptive" },
     "in_shm_h2_profile": true,
-    "description": "Linux eventfd wake path instead of futex (no pre-wait spin). The full matrix.",
-    "os": ["linux"]
+    "wake_mechanism": { "linux": "futex" },
+    "description": "For comparison only: futex wake with the ring's adaptive pre-wait spin (futex-only; 2000-10000 iterations, starting at 3000, never below 2000). Not comparable cell by cell with Go's spin preset (Go: adaptive spin of at most 2000 iterations on its eventfd wake); compare it with this language's default.",
+    "os": ["linux"],
+    "concurrency": [1, 10, 100],
+    "payloads": [1, 1024, 16384, 65536]
   },
   "frame16k": {
     "env": { "SHM_FAIR_MAX_FRAME": "16384" },
     "in_shm_h2_profile": false,
-    "description": "DATA frames capped at 16 KiB, the HTTP/2 default SETTINGS_MAX_FRAME_SIZE. OUTSIDE the SHM/H2-1 profile, which fixes the maximum frame payload at 2^24-1: a what-if, not a deployable configuration.",
+    "wake_mechanism": { "linux": "eventfd", "windows": "windows-named-event" },
+    "description": "DATA frames capped at 16 KiB, the HTTP/2 default SETTINGS_MAX_FRAME_SIZE. Not only a frame cap: SHM_FAIR_MAX_FRAME also turns off the inline-continuation fast path and the server's HEADERS+DATA+trailers coalescing, so each stream frame costs one extra thread-pool hop. OUTSIDE the SHM/H2-1 profile, which fixes the maximum frame payload at 2^24-1: a what-if, not a deployable configuration.",
     "concurrency": [1, 10],
     "payloads": [16384, 65536, 262144, 1048576, 4194304]
   }

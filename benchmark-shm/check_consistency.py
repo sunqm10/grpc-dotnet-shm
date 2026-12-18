@@ -21,6 +21,12 @@ A ratio outside the tolerance means one side was measured while the machine
 was disturbed; re-measure that stretch. Pass --legacy TUNED FAIR to run the
 check used for the retired tuned/fair arms instead.
 
+Files from round 4 on also record host quiescence per repetition (flags
+other_load / anchor_drift / baseline_wait_timeout) and the observed SHM wake;
+a short summary of those is printed after the pairs. It is informational and
+does not change the exit status. Any preset (default, futex, spin, frame16k)
+works, as long as both files use the same one.
+
 Usage:
     python -I check_consistency.py DEFAULT.json EQUAL.json [--tolerance 0.2]
 
@@ -47,6 +53,28 @@ def shm_profile(path):
 
 def p50(run):
     return run["latency_us"]["p50"]
+
+
+def host_summary(label, path):
+    """Round-4 recording, informational (does not change the exit status):
+    runs with host-flagged repetitions, SHM runs whose observed wake differs
+    from the configured one, and the blocks' anchor drift. Files from before
+    round 4 have none of these fields and print nothing."""
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    runs = doc.get("runs", [])
+    flagged = [r for r in runs if r.get("host_flagged_reps")]
+    wake_off = [r for r in runs if (r.get("wake") or {}).get("configured")
+                and r["wake"].get("observed") != r["wake"]["configured"]]
+    drifts = [b["anchor"]["drift_pct"] for b in doc.get("blocks", [])
+              if (b.get("anchor") or {}).get("drift_pct") is not None]
+    if not (flagged or wake_off or drifts or "quiescence" in doc):
+        return
+    flags = sorted({x for r in flagged for x in r.get("host_flags", [])})
+    print(f"  {label}: {len(flagged)} of {len(runs)} run(s) with host-flagged repetitions"
+          f"{' (' + ', '.join(flags) + ')' if flags else ''}; {len(wake_off)} SHM run(s) with observed wake "
+          f"!= configured; anchor drift over {len(drifts)} block(s): "
+          f"{'%.1f..%.1f %%' % (min(drifts), max(drifts)) if drifts else 'n/a'}")
 
 
 def compare(label_a, a, label_b, b, pairs, tolerance, title):
@@ -110,6 +138,9 @@ def main():
             b = {k + ("c1",): cli[k] for k in keys}
             flagged += compare("mux us", a, "clients us", b, [k + ("c1",) for k in keys], args.tolerance,
                                f"3. UDS concurrency 1, multiplexed vs clients ({name} arm)")
+        print("\nHost quiescence and wake (informational)")
+        host_summary("default", args.a)
+        host_summary("equal", args.b)
 
     print(f"\n{flagged} pair(s) flagged")
     sys.exit(1 if flagged else 0)

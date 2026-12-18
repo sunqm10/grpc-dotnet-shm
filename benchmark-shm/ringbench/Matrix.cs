@@ -133,7 +133,23 @@ sealed record CellSample(
     double CpuUsPerOp,
     double RssPeakMb,
     long Ops,
-    double? SystemCpuPercent);
+    double? SystemCpuPercent)
+{
+    /// <summary>Measured window, seconds (rps = Ops / ElapsedS).</summary>
+    public double ElapsedS { get; init; }
+    public double Rps => ElapsedS > 0 ? Ops / ElapsedS : 0;
+    /// <summary>UTC at the start of the measurement window.</summary>
+    public string Utc { get; init; } = "";
+    public double? StealPercent { get; init; }
+    /// <summary>Max thread count sampled in the window (Linux), client and server process.</summary>
+    public int? ClientThreads { get; init; }
+    public int? ServerThreads { get; init; }
+    /// <summary>{configured, observed, ...} for SHM; null for UDS.</summary>
+    public Dictionary<string, object?>? Wake { get; init; }
+    /// <summary>Over the repetition (warmup + window): REFUSED_STREAM sent by the server, retried by the client.</summary>
+    public long? RefusedStreamsSent { get; init; }
+    public long? RefusedStreamsReceived { get; init; }
+}
 
 /// <summary>
 /// What one matrix cell runs: arm, concurrency model, and the SHM settings
@@ -186,6 +202,15 @@ sealed class MatrixOptions
     public string ShmProfileName = "default";
     public ShmProfile? ShmProfile;
 
+    /// <summary>Free text about the host, recorded as host_note (--host-note).</summary>
+    public string HostNote = "";
+
+    /// <summary>
+    /// The blocks[] item run_g3_matrix.sh wrote for this block (idle baseline
+    /// and anchor; --matrix-block-info). Null when run directly.
+    /// </summary>
+    public string? BlockInfoPath;
+
     /// <summary>
     /// multiplexed: one client, one connection, N concurrent calls, SHM
     /// single-stream mode off. clients: N clients in this process, each with
@@ -231,6 +256,11 @@ static class MatrixRunner
         // Cells are keyed exactly as the contract identifies them.
         var done = new HashSet<string>(StringComparer.Ordinal);
         var blocks = new List<string>();
+        // Round 4: one item per run_g3_matrix.sh block that touched this file
+        // (idle baseline and anchor drift), from --matrix-block-info.
+        var blockItems = new List<object?>();
+        var block = BlockInfo.Load(opt.BlockInfoPath);
+        string? wakeConfigured = (opt.ShmProfile ?? ShmProfile.Load(opt.ShmProfileName)).ConfiguredWake;
         if (opt.Resume && File.Exists(opt.OutPath))
         {
             try
@@ -264,6 +294,8 @@ static class MatrixRunner
                     meta["remeasured"] = JsonSerializer.Deserialize<object>(rm.GetRawText());
                 if (root.TryGetProperty("blocks_started_utc", out var bs))
                     blocks.AddRange(bs.EnumerateArray().Select(x => x.GetString()!));
+                if (root.TryGetProperty("blocks", out var bi) && bi.ValueKind == JsonValueKind.Array)
+                    blockItems.AddRange(bi.EnumerateArray().Select(x => (object?)JsonSerializer.Deserialize<object>(x.GetRawText())));
                 if (prevCommit != null && prevCommit != (string?)meta["commit"])
                 {
                     Console.WriteLine($"NOTE: resuming a file measured at {prevCommit[..12]}, " +
@@ -303,6 +335,11 @@ static class MatrixRunner
 
         blocks.Add(DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
         meta["blocks_started_utc"] = blocks;
+        if (block != null && !blockItems.Any(b => b is JsonElement e && e.ValueKind == JsonValueKind.Object &&
+                                                  e.TryGetProperty("block", out var n) && n.ValueKind == JsonValueKind.Number &&
+                                                  n.GetInt32() == block.Block))
+            blockItems.Add(block.Raw);
+        meta["blocks"] = blockItems;
 
         // Checkpoint after every cell. A full matrix is hours long, and an
         // interruption (OOM reaper, Ctrl-C, reboot) must not discard everything
@@ -366,6 +403,9 @@ static class MatrixRunner
                     ShmProfile: opt.ShmProfileName);
                 cell.Validate();
                 var samples = new List<CellSample>();
+                // Every measured repetition (repetitions_detail), including
+                // any the wake check rejected (with err).
+                var details = new List<Dictionary<string, object?>>();
 
                 // One fresh client/server process pair per cell.
                 //
@@ -456,12 +496,31 @@ static class MatrixRunner
                         {
                             var s = await MeasureCellAsync(
                                 env, workload, payload, conc,
-                                opt.WarmupSeconds, opt.DurationSeconds, calls, cts.Token)
+                                opt.WarmupSeconds, opt.DurationSeconds, calls, cts.Token,
+                                transport == "shm" ? wakeConfigured : null)
                                 .ConfigureAwait(false);
-                            samples.Add(s);
+                            var err = HostProbe.WakeFailure(s.Wake);
+                            var d = RepDetail(s, block, err);
+                            details.Add(d);
+                            var flags = (List<string>)d["flags"]!;
                             Console.WriteLine(
                                 $"  {cellId} rep{rep + 1}: p50={s.P50Us:F2}us p99={s.P99Us:F2}us " +
-                                $"{s.ThroughputMBps:F1}MB/s ops={s.Ops}");
+                                $"{s.ThroughputMBps:F1}MiB/s ops={s.Ops} rps={s.Rps:F0} " +
+                                $"cpu={(s.SystemCpuPercent is { } c ? c.ToString("F1", CultureInfo.InvariantCulture) + "%" : "n/a")} " +
+                                (s.StealPercent is { } st ? $"steal={st:F1}% " : "") +
+                                $"other={d["other_busy_cores"] ?? "n/a"}" +
+                                (s.Wake != null ? $" wake={s.Wake["observed"]}" : "") +
+                                (flags.Count > 0 ? $" flags={string.Join(',', flags)}" : ""));
+                            if (err != null)
+                            {
+                                // The cell's connections chose their wake when
+                                // they were opened; the next repetition would
+                                // reuse them. Fail the cell.
+                                Console.WriteLine($"  {cellId} rep{rep + 1}: FAILED ({err})");
+                                skipped.Add($"{cellId} rep{rep + 1}: {err}");
+                                break;
+                            }
+                            samples.Add(s);
                         }
                         catch (Exception ex)
                         {
@@ -503,7 +562,8 @@ static class MatrixRunner
                 }
 
                 if (samples.Count > 0)
-                    runs.Add(BuildRun(workload, transport, payload, cell, opt, samples, env?.Connect));
+                    runs.Add(BuildRun(workload, transport, payload, cell, opt, samples, env?.Connect, details,
+                        transport == "shm" ? wakeConfigured : null));
                 Checkpoint();
             }
         }
@@ -561,7 +621,7 @@ static class MatrixRunner
         BenchEnv env, string workload, int payloadBytes, int concurrency,
         double warmupS, double durationS,
         List<Grpc.Core.AsyncDuplexStreamingCall<SimpleRequest, SimpleResponse>>? calls,
-        CancellationToken ct)
+        CancellationToken ct, string? wakeConfigured)
     {
         var req = new SimpleRequest
         {
@@ -569,54 +629,98 @@ static class MatrixRunner
             Payload = MatrixPayload.Make(payloadBytes),
         };
 
-        var rss = new RssSampler(env.ServerProcess);
-
-        if (string.Equals(workload, "unary", StringComparison.Ordinal))
-        {
-            // Warmup: same shape as the measured phase, nothing recorded.
-            await RunUnaryPhaseAsync(env.Clients, req, concurrency, warmupS, record: false, ct)
-                .ConfigureAwait(false);
-
-            double cpuBefore = CaptureCpuUs(env.ServerProcess);
-            var sysBefore = SystemCpu.Take();
-            rss.Start();
-            var sw = Stopwatch.StartNew();
-            var states = await RunUnaryPhaseAsync(env.Clients, req, concurrency, durationS, record: true, ct)
-                .ConfigureAwait(false);
-            sw.Stop();
-            rss.Stop();
-            var sysAfter = SystemCpu.Take();
-            double cpuAfter = CaptureCpuUs(env.ServerProcess);
-
-            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb,
-                SystemCpu.BusyPercent(sysBefore, sysAfter));
-        }
-
-        if (string.Equals(workload, "streaming", StringComparison.Ordinal))
-        {
+        bool unary = string.Equals(workload, "unary", StringComparison.Ordinal);
+        if (!unary && !string.Equals(workload, "streaming", StringComparison.Ordinal))
+            throw new ArgumentException($"Unknown workload '{workload}'", nameof(workload));
+        if (!unary)
             ArgumentNullException.ThrowIfNull(calls);
 
-            // The caller owns these streams and keeps them open across every
-            // repetition; this method must not close them.
-            await RunStreamingPhaseAsync(calls, req, warmupS, record: false, ct)
-                .ConfigureAwait(false);
+        bool shm = env.Transport == "shm";
+        int? serverPid = ServerPid(env.ServerProcess);
+        // Refused streams over the repetition (warmup + window).
+        long? retriesBefore = shm ? HostProbe.RefusedStreamRetries() : null;
+        long? sentBefore = shm && serverPid is { } sp0 ? ServerReports.RefusedSent(sp0) : null;
 
-            double cpuBefore = CaptureCpuUs(env.ServerProcess);
-            var sysBefore = SystemCpu.Take();
-            rss.Start();
-            var sw = Stopwatch.StartNew();
-            var states = await RunStreamingPhaseAsync(calls, req, durationS, record: true, ct)
-                .ConfigureAwait(false);
-            sw.Stop();
-            rss.Stop();
-            var sysAfter = SystemCpu.Take();
-            double cpuAfter = CaptureCpuUs(env.ServerProcess);
+        var rss = new RssSampler(env.ServerProcess);
 
-            return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb,
-                SystemCpu.BusyPercent(sysBefore, sysAfter));
+        // Warmup: same shape as the measured phase, nothing recorded. The
+        // caller owns the streaming calls and keeps them open across every
+        // repetition; this method must not close them.
+        if (unary)
+            await RunUnaryPhaseAsync(env.Clients, req, concurrency, warmupS, record: false, ct).ConfigureAwait(false);
+        else
+            await RunStreamingPhaseAsync(calls!, req, warmupS, record: false, ct).ConfigureAwait(false);
+
+        string utc = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+        double cpuBefore = CaptureCpuUs(env.ServerProcess);
+        var sysBefore = SystemCpu.Take();
+        rss.Start();
+        var sw = Stopwatch.StartNew();
+        var states = unary
+            ? await RunUnaryPhaseAsync(env.Clients, req, concurrency, durationS, record: true, ct).ConfigureAwait(false)
+            : await RunStreamingPhaseAsync(calls!, req, durationS, record: true, ct).ConfigureAwait(false);
+        sw.Stop();
+        rss.Stop();
+        var sysAfter = SystemCpu.Take();
+        double cpuAfter = CaptureCpuUs(env.ServerProcess);
+
+        // Wake read-back at the close of the window: the connections are
+        // still open, and the /proc scan stays out of the timed phase.
+        Dictionary<string, object?>? wake = null;
+        if (shm)
+        {
+            if (wakeConfigured is "eventfd" or "futex")
+            {
+                int? clientNow = HostProbe.EventfdCount(Environment.ProcessId);
+                int? serverNow = serverPid is { } sp ? HostProbe.EventfdCount(sp) : null;
+                int? cd = clientNow - env.ClientEventfdBase;
+                int? sd = serverNow - env.ServerEventfdBase;
+                int? socks = HostProbe.FdsSockCount(env.ShmSegmentBase);
+                wake = new Dictionary<string, object?>
+                {
+                    ["configured"] = wakeConfigured,
+                    ["observed"] = HostProbe.ObserveWake(wakeConfigured, env.Clients.Count, cd, sd, socks),
+                    ["client_eventfd_fds_delta"] = cd,
+                    ["server_eventfd_fds_delta"] = sd,
+                    ["fds_sock_files"] = socks,
+                    ["connections"] = env.Clients.Count,
+                    ["method"] = "eventfd fds in /proc/<pid>/fd against a baseline before the cell's connections, " +
+                                 "and .fds.sock files in /dev/shm, counted at the close of the window",
+                };
+            }
+            else
+            {
+                wake = new Dictionary<string, object?> { ["configured"] = wakeConfigured, ["observed"] = wakeConfigured };
+            }
         }
 
-        throw new ArgumentException($"Unknown workload '{workload}'", nameof(workload));
+        long? retries = null, sent = null;
+        if (shm)
+        {
+            retries = HostProbe.RefusedStreamRetries() - retriesBefore;
+            // The server prints its count every 250 ms when it changes.
+            await Task.Delay(300, CancellationToken.None).ConfigureAwait(false);
+            sent = serverPid is { } sp1 ? ServerReports.RefusedSent(sp1) - sentBefore : null;
+        }
+
+        return Summarize(states, sw.Elapsed, payloadBytes, cpuAfter - cpuBefore, rss.PeakMb,
+            SystemCpu.BusyPercent(sysBefore, sysAfter)) with
+        {
+            ElapsedS = sw.Elapsed.TotalSeconds,
+            Utc = utc,
+            StealPercent = SystemCpu.StealPercent(sysBefore, sysAfter),
+            ClientThreads = rss.MaxClientThreads,
+            ServerThreads = rss.MaxServerThreads,
+            Wake = wake,
+            RefusedStreamsSent = sent,
+            RefusedStreamsReceived = retries,
+        };
+    }
+
+    static int? ServerPid(Process? p)
+    {
+        try { return p is { HasExited: false } ? p.Id : null; }
+        catch { return null; }
     }
 
     /// <param name="clients">
@@ -748,15 +852,64 @@ static class MatrixRunner
             : (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2.0;
     }
 
+    /// <summary>One repetitions_detail item (Go field names).</summary>
+    static Dictionary<string, object?> RepDetail(CellSample s, BlockInfo? block, string? err)
+    {
+        double? busy = s.SystemCpuPercent is { } p ? Round3(p / 100.0 * Environment.ProcessorCount) : null;
+        // The benchmark's own cores: client + server process CPU over the window.
+        double own = s.CpuUsPerOp * s.Rps / 1e6;
+        var (other, flags) = HostProbe.RepQuiescence(busy, own, block);
+        var d = new Dictionary<string, object?>
+        {
+            ["p50_us"] = Round3(s.P50Us),
+            ["p99_us"] = Round3(s.P99Us),
+            ["rps"] = Round3(s.Rps),
+            ["utc"] = s.Utc,
+            ["block"] = block?.Block,
+            ["cpu_us_per_op"] = Round3(s.CpuUsPerOp),
+            ["system_cpu_percent"] = s.SystemCpuPercent is { } c ? Round3(c) : null,
+            ["system_cpu_busy_cores"] = busy,
+            ["steal_pct"] = s.StealPercent is { } st ? Round3(st) : null,
+            ["baseline_busy_cores"] = block?.BaselineBusyCores,
+            ["other_busy_cores"] = other,
+            ["anchor_drift_pct"] = block?.AnchorDriftPct,
+            ["flags"] = flags,
+            ["client_threads"] = s.ClientThreads,
+            ["server_threads"] = s.ServerThreads,
+            ["wake"] = s.Wake,
+            ["refused_streams_sent"] = s.RefusedStreamsSent,
+            ["refused_streams_received"] = s.RefusedStreamsReceived,
+        };
+        if (err != null) d["err"] = err;
+        return d;
+    }
+
+    static double? MedianOf(IEnumerable<Dictionary<string, object?>> reps, string key)
+    {
+        var xs = reps.Select(r => r[key]).Where(v => v != null).Select(v => Convert.ToDouble(v, CultureInfo.InvariantCulture)).ToList();
+        return xs.Count > 0 ? Round3(Median(xs)) : null;
+    }
+
+    static long? MaxOf(IEnumerable<Dictionary<string, object?>> reps, string key)
+    {
+        var xs = reps.Select(r => r[key]).Where(v => v != null).Select(v => Convert.ToInt64(v, CultureInfo.InvariantCulture)).ToList();
+        return xs.Count > 0 ? xs.Max() : null;
+    }
+
     static Dictionary<string, object?> BuildRun(
         string workload, string transport, int payload, MatrixCell cell,
-        MatrixOptions opt, List<CellSample> samples, Dictionary<string, object?>? connect)
+        MatrixOptions opt, List<CellSample> samples, Dictionary<string, object?>? connect,
+        List<Dictionary<string, object?>> details, string? wakeConfigured)
     {
         var h2 = Http2Parity.Describe(transport, cell.Arm, cell.ShmRingBytes);
         var c2s = (Dictionary<string, object?>)h2["client_to_server"]!;
         var cpu = samples.Where(s => s.SystemCpuPercent.HasValue).Select(s => s.SystemCpuPercent!.Value).ToList();
         double? sysCpu = cpu.Count > 0 ? Round3(Median(cpu)) : null;
         bool shm = transport == "shm";
+        // Medians and flags over the repetitions kept (not those the wake check rejected).
+        var kept = details.Where(d => !d.ContainsKey("err")).ToList();
+        var observed = kept.Select(d => d["wake"] as Dictionary<string, object?>).Where(w => w != null)
+            .Select(w => (string?)w!["observed"]).Distinct().ToList();
         return new Dictionary<string, object?>
         {
             ["workload"] = workload,
@@ -779,6 +932,9 @@ static class MatrixRunner
             },
             ["throughput_mb_per_s"] = Round3(Median(samples.Select(s => s.ThroughputMBps))),
             ["throughput_counts_both_directions"] = false,
+            // Calls per second (streaming: round-trip messages per second),
+            // median over repetitions of ops / measured seconds.
+            ["rps"] = Round3(Median(samples.Select(s => s.Rps))),
             ["cpu_us_per_op"] = Round3(Median(samples.Select(s => s.CpuUsPerOp))),
             // Machine-wide: busy percent of all logical CPUs during the
             // measurement window (median over repetitions).
@@ -793,6 +949,24 @@ static class MatrixRunner
             ["ops_total"] = samples.Sum(s => s.Ops),
             // Opening the cell's connections, all at once; not in latency_us.
             ["connect"] = connect,
+            // Round 4: host quiescence, wake read-back, refused streams (Go names).
+            ["steal_pct"] = MedianOf(kept, "steal_pct"),
+            ["baseline_busy_cores"] = MedianOf(kept, "baseline_busy_cores"),
+            ["other_busy_cores"] = MedianOf(kept, "other_busy_cores"),
+            ["host_flags"] = kept.SelectMany(d => (List<string>)d["flags"]!).Distinct().OrderBy(f => f, StringComparer.Ordinal).ToList(),
+            ["host_flagged_reps"] = kept.Count(d => ((List<string>)d["flags"]!).Count > 0),
+            ["client_threads"] = MedianOf(kept, "client_threads"),
+            ["server_threads"] = MedianOf(kept, "server_threads"),
+            ["refused_streams_sent"] = MaxOf(kept, "refused_streams_sent"),
+            ["refused_streams_received"] = MaxOf(kept, "refused_streams_received"),
+            ["wake"] = shm
+                ? new Dictionary<string, object?>
+                {
+                    ["configured"] = wakeConfigured,
+                    ["observed"] = observed.Count == 1 ? observed[0] : observed.Count == 0 ? null : "mixed",
+                }
+                : null,
+            ["repetitions_detail"] = details,
         };
     }
 
@@ -818,6 +992,8 @@ static class MatrixRunner
             ["cpu"] = CpuName(),
             ["cores"] = PhysicalCores(),
             ["threads"] = Environment.ProcessorCount,
+            ["host_kind"] = HostProbe.HostKind(),
+            ["host_note"] = opt.HostNote,
             ["arm"] = opt.Arm,
             ["process_model"] = "separate",
             ["concurrency_models"] = new Dictionary<string, object?>
@@ -830,10 +1006,14 @@ static class MatrixRunner
             ["clients_ring_bytes_at_high_concurrency"] = (long)opt.ClientsRingBytes,
             ["high_concurrency_rule"] = $"concurrency >= {opt.HighConcurrency} runs payloads up to {opt.HighConcurrencyMaxPayload} B only",
             ["shm_profile"] = (opt.ShmProfile ?? ShmProfile.Load(opt.ShmProfileName)).ToJson(),
-            ["spin"] = SpinState(),
-            ["system_cpu_method"] = OperatingSystem.IsWindows()
-                ? "GetSystemTimes, busy percent of all logical CPUs over the measurement window"
-                : "/proc/stat aggregate, busy percent of all logical CPUs over the measurement window",
+            ["spin"] = SpinState((opt.ShmProfile ?? ShmProfile.Load(opt.ShmProfileName)).ConfiguredWake),
+            ["system_cpu_method"] = OperatingSystem.IsWindows() ? SystemCpu.MethodWindows : SystemCpu.MethodLinux,
+            ["own_cores_method"] = "cpu_us_per_op * rps / 1e6: client (this process) + server process CPU " +
+                                   "(Process.TotalProcessorTime) over the window; other_busy_cores = " +
+                                   "system_cpu_busy_cores - own cores",
+            ["throughput_unit"] = HostProbe.ThroughputUnit,
+            ["quiescence"] = HostProbe.Quiescence(),
+            ["baseline_quiet_rule"] = HostProbe.BaselineQuietRule,
             // When the run started. Small-message SHM latency drifted by up to
             // 2x between measurement days on the same machine while UDS barely
             // moved, so cells measured on different days must not be mixed.
@@ -845,22 +1025,41 @@ static class MatrixRunner
     /// Spin and yield behaviour in effect. The run refuses to start unless the
     /// SHM_* variables are exactly those of its preset (shm_profile).
     /// </summary>
-    static Dictionary<string, object?> SpinState() => new()
+    static Dictionary<string, object?> SpinState(string? wakeConfigured) => new()
     {
         ["SHM_WRITER_SPIN_ITERATIONS"] = Environment.GetEnvironmentVariable("SHM_WRITER_SPIN_ITERATIONS"),
         ["SHM_WIN_ALLOW_SPIN"] = Environment.GetEnvironmentVariable("SHM_WIN_ALLOW_SPIN"),
         ["SHM_EVENTFD_WAKE"] = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE"),
         ["SHM_FUTEX_SPIN_ITERATIONS"] = Environment.GetEnvironmentVariable("SHM_FUTEX_SPIN_ITERATIONS"),
+        // The preset's configured wake (Go: spin.wake_mechanism); what each
+        // repetition actually observed is in runs[].wake.
+        ["wake_mechanism"] = wakeConfigured,
         ["writer_loop_spin_iterations"] = ShmConstants.WriterLoopSpinIterations,
         ["ring_wait_adaptive_spin"] = RingSpinState(),
         ["single_stream_idle_yield"] = "one Thread.Yield per writer idle->block transition, only on single-stream connections (clients model)",
         ["mres_default_spin"] = ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
+        ["receive_striper_task_wait"] = "ReceiveStriper stripe threads block in Task.GetAwaiter().GetResult() on " +
+                                        "WaitToReadAsync().AsTask(); .NET's blocking Task wait spins briefly (SpinWait) " +
+                                        "before it parks; no switch",
         ["deferred_frame_wait"] = "blocks until a window update, refund, cancel or stream removal (no busy wait)",
+        ["notes"] = SpinNotes,
     };
+
+    /// <summary>Same text as run_official_harness.py SPIN_NOTES.</summary>
+    const string SpinNotes =
+        "ring pre-wait spin: futex wait only, SHM_FUTEX_SPIN_ITERATIONS (unset/0 off; spin preset 'adaptive' = " +
+        "2000-10000 Thread.SpinWait(1) iterations, starting at 3000, never below 2000); eventfd and Windows named " +
+        "events never spin (Windows only with SHM_WIN_ALLOW_SPIN=1). Writer loop: SHM_WRITER_SPIN_ITERATIONS (0) " +
+        "plus one Thread.Yield per idle->block transition on single-stream connections. ManualResetEventSlim " +
+        "default SpinCount (35) on writer and flow-control waits. ReceiveStriper: each stripe thread blocks in " +
+        "Task.GetAwaiter().GetResult() on WaitToReadAsync().AsTask(), and .NET's blocking Task wait spins briefly " +
+        "(SpinWait) before it parks; no switch. Shutdown/connect-only spins and polls are listed in " +
+        "ENVIRONMENT_VARIABLES.md.";
 
     static string RingSpinState()
     {
-        var eventfd = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE") == "1";
+        // Linux default is eventfd since round 4; SHM_EVENTFD_WAKE=0 selects futex.
+        var eventfd = Environment.GetEnvironmentVariable("SHM_EVENTFD_WAKE") != "0";
         if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("SHM_WIN_ALLOW_SPIN") != "1")
             return "off (Windows default; SHM_WIN_ALLOW_SPIN unset)";
         if (OperatingSystem.IsLinux() && eventfd)
@@ -908,17 +1107,11 @@ static class MatrixRunner
         if (OperatingSystem.IsWindows()) return "windows";
         if (OperatingSystem.IsLinux())
         {
-            // WSL2 is not bare metal and must not be silently compared against
-            // a native Linux box; label it so the gRFC table can caveat it.
-            try
-            {
-                string v = File.Exists("/proc/version") ? File.ReadAllText("/proc/version") : "";
-                if (v.Contains("microsoft", StringComparison.OrdinalIgnoreCase) ||
-                    v.Contains("WSL", StringComparison.OrdinalIgnoreCase))
-                    return "linux-wsl2";
-            }
-            catch { }
-            return "linux";
+            // WSL2 is not a native Linux host and must not be silently
+            // compared against one; label it so the gRFC table can caveat it.
+            // Strict detection (WSLInterop or a microsoft-standard-WSL kernel),
+            // so an Azure kernel banner is not mistaken for WSL.
+            return HostProbe.IsWsl() ? "linux-wsl2" : "linux";
         }
         return RuntimeInformation.OSDescription;
     }
@@ -990,13 +1183,27 @@ static class MatrixRunner
         Task? _loop;
         long _peakBytes;
 
-        public RssSampler(Process? server) => _server = server;
+        int? _serverPid;
+        int? _maxClientThreads;
+        int? _maxServerThreads;
+
+        public RssSampler(Process? server)
+        {
+            _server = server;
+            try { _serverPid = server is { HasExited: false } ? server.Id : null; }
+            catch { _serverPid = null; }
+        }
 
         public double PeakMb => _peakBytes / (1024.0 * 1024.0);
+
+        /// <summary>Largest thread count sampled (Linux /proc/&lt;pid&gt;/status), else null.</summary>
+        public int? MaxClientThreads => _maxClientThreads;
+        public int? MaxServerThreads => _maxServerThreads;
 
         public void Start()
         {
             _peakBytes = 0;
+            _maxClientThreads = _maxServerThreads = null;
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
             _loop = Task.Run(async () =>
@@ -1025,6 +1232,11 @@ static class MatrixRunner
                 if (total > _peakBytes) _peakBytes = total;
             }
             catch { /* best effort */ }
+            // Threads per process (Linux only; one small file each).
+            if (HostProbe.ThreadCount(Environment.ProcessId) is { } ct && !(ct <= _maxClientThreads))
+                _maxClientThreads = ct;
+            if (_serverPid is { } sp && HostProbe.ThreadCount(sp) is { } st && !(st <= _maxServerThreads))
+                _maxServerThreads = st;
         }
 
         public void Stop()

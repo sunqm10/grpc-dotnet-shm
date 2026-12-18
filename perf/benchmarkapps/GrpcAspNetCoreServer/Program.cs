@@ -103,6 +103,33 @@ public class Program
         using var shutdown = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdown.Cancel(); };
 
+        // For run_official_harness.py: REFUSED_STREAM frames this server has
+        // sent, printed at start and whenever the count changes (polled every
+        // 250 ms; "n/a" if the transport has no such counter).
+        _ = Task.Run(async () =>
+        {
+            long? last = null;
+            var first = true;
+            while (!shutdown.IsCancellationRequested)
+            {
+                var now = ShmCounters.RefusedStreamsSent();
+                if (first || now != last)
+                {
+                    Console.WriteLine($"SHM refused streams sent: {ShmCounters.Format(now)}");
+                    first = false;
+                    last = now;
+                }
+                try
+                {
+                    await Task.Delay(250, shutdown.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        });
+
         try
         {
             await server.RunAsync(shutdown.Token);

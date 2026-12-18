@@ -187,6 +187,15 @@ class Program
 
             CreateChannels();
 
+#if NET10_0_OR_GREATER
+            // Wake read-back for run_official_harness.py: this process's
+            // eventfds before any shared memory connection is opened.
+            if (!string.IsNullOrEmpty(_options.ShmSegmentName) && Common.ShmCounters.EventfdCount() is int eventfds)
+            {
+                Log($"SHM eventfd fds before connect: {eventfds}");
+            }
+#endif
+
             if (_options.Preconnect)
             {
                 await PreconnectAsync();
@@ -309,6 +318,13 @@ class Program
             _stopped = true;
             _workTimer.Stop();
             CalculateStatistics();
+#if NET10_0_OR_GREATER
+            if (!string.IsNullOrEmpty(_options.ShmSegmentName))
+            {
+                // Unary calls the transport retried after REFUSED_STREAM.
+                Log($"SHM refused stream retries: {Common.ShmCounters.Format(Common.ShmCounters.RefusedStreamRetries())}");
+            }
+#endif
         }
         finally
         {

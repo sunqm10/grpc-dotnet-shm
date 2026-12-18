@@ -21,6 +21,7 @@
     </None>
 
     <Compile Include="..\..\..\test\Shared\HttpEventSourceListener.cs" Link="HttpEventSourceListener.cs" />
+    <Compile Include="..\Shared\ShmCounters.cs" Link="ShmCounters.cs" />
 
     <PackageReference Include="Microsoft.Crank.EventSources" />
     <PackageReference Include="Microsoft.Extensions.Logging" />

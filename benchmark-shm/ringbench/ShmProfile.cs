@@ -9,7 +9,8 @@ sealed record ShmProfile(
     IReadOnlyDictionary<string, string> Env,
     bool InShmH2Profile,
     string Description,
-    IReadOnlyList<string>? Os)
+    IReadOnlyList<string>? Os,
+    IReadOnlyDictionary<string, string> WakeMechanism)
 {
     public const string FileName = "shm_profiles.json";
 
@@ -26,8 +27,11 @@ sealed record ShmProfile(
         }
         var env = p.GetProperty("env").EnumerateObject().ToDictionary(e => e.Name, e => e.Value.GetString()!);
         var os = p.TryGetProperty("os", out var o) ? o.EnumerateArray().Select(x => x.GetString()!).ToList() : null;
+        var wake = p.TryGetProperty("wake_mechanism", out var w)
+            ? w.EnumerateObject().ToDictionary(e => e.Name, e => e.Value.GetString()!)
+            : new Dictionary<string, string>();
         return new ShmProfile(name, env, p.GetProperty("in_shm_h2_profile").GetBoolean(),
-            p.GetProperty("description").GetString()!, os);
+            p.GetProperty("description").GetString()!, os, wake);
     }
 
     /// <summary>
@@ -61,6 +65,13 @@ sealed record ShmProfile(
         ["in_shm_h2_profile"] = InShmH2Profile,
         ["description"] = Description,
     };
+
+    /// <summary>
+    /// The wake mechanism this preset configures on this OS (recorded as
+    /// wake.configured and spin.wake_mechanism): "eventfd", "futex",
+    /// "windows-named-event", or null if the preset does not say.
+    /// </summary>
+    public string? ConfiguredWake => WakeMechanism.TryGetValue(CurrentOs, out var w) ? w : null;
 
     static string CurrentOs => OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsLinux() ? "linux" : "other";
 

@@ -34,12 +34,29 @@ Methodology, chosen to match ringbench's --matrix mode:
 Fields the upstream harness does not measure (cpu_us_per_op, rss_peak_mb) are
 emitted as null rather than estimated.
 
+Host quiescence and wake read-back (see g3_host.py for the rules, shared with
+run_g3_matrix.sh and mirrored in ringbench/HostProbe.cs):
+
+  * the driver samples machine CPU (steal excluded and reported as steal_pct),
+    the client's and the server's process CPU (/proc/<pid>/stat; Windows:
+    psutil if installed, else null) and thread counts (/proc/<pid>/status)
+    every 0.25 s; other_busy_cores = machine busy cores - client and server
+    process cores over the measurement window.
+  * --block-info is the blocks[] item run_g3_matrix.sh wrote for this block
+    (idle baseline and anchor); every repetition carries its block's values
+    and flags.
+  * SHM on Linux: eventfd descriptors of both processes and the segment's
+    .fds.sock files are counted once in the middle of the window; an eventfd
+    preset fails a repetition that observed anything else.
+  * refused streams: the server prints ShmConnection.RefusedStreamsSent, the
+    client ShmControlHandler.RefusedStreamRetries (read by reflection; null
+    when the counter does not exist).
+
 Usage (from benchmark-shm/), the same on Windows and Linux:
     python -I run_official_harness.py --arm equal --out results/official/<os>/equal/results.json
 """
 
 import argparse
-import ctypes
 import json
 import threading
 import os
@@ -56,6 +73,10 @@ from pathlib import Path
 SCHEMA = "grfc-g3-bench-v1"
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
+# Run with -I, which leaves the script's directory off sys.path; the shared
+# host helpers live next to this script.
+sys.path.insert(0, str(SCRIPT_DIR))
+import g3_host as gh  # noqa: E402
 SERVER_DLL = REPO_ROOT / "perf/benchmarkapps/GrpcAspNetCoreServer/bin/Release/net10.0/GrpcAspNetCoreServer.dll"
 CLIENT_DLL = REPO_ROOT / "perf/benchmarkapps/GrpcClient/bin/Release/net10.0/GrpcClient.dll"
 
@@ -69,7 +90,8 @@ def load_shm_profile(name):
         sys.exit(f"unknown SHM profile '{name}' (known: {', '.join(profiles)})")
     p = profiles[name]
     return {"name": name, "env": dict(p["env"]), "in_shm_h2_profile": p["in_shm_h2_profile"],
-            "description": p["description"], "os": p.get("os")}
+            "description": p["description"], "os": p.get("os"),
+            "wake_mechanism": dict(p.get("wake_mechanism") or {})}
 
 
 def shm_profile_violation(profile):
@@ -85,7 +107,7 @@ def shm_profile_violation(profile):
     for k, v in profile["env"].items():
         if k not in actual:
             problems.append(f"SHM profile '{profile['name']}' requires {k}={v}, which is not set")
-    here = "windows" if sys.platform.startswith("win") else "linux" if sys.platform.startswith("linux") else "other"
+    here = gh.current_os()
     if profile["os"] and here not in profile["os"]:
         problems.append(f"SHM profile '{profile['name']}' runs on {'/'.join(profile['os'])} only, not {here}")
     return "; ".join(problems) or None
@@ -146,6 +168,10 @@ RE_KESTREL_H2 = re.compile(r"Kestrel HTTP/2 limits: stream_window=(\d+) connecti
                            r"max_frame_size=(\d+) max_streams=(\d+) header_table_size=(\d+)")
 RE_CLIENT_H2 = re.compile(r"SocketsHttpHandler HTTP/2: initial_stream_window=(\d+) dynamic_window_sizing=(\w+) "
                           r"max_stream_window=(\S+) multiple_connections=(\w+)")
+# Printed by the perf apps for this harness (perf/benchmarkapps/Shared/ShmCounters.cs).
+RE_CLIENT_EVENTFD_BASE = re.compile(r"SHM eventfd fds before connect: (\d+)")
+RE_CLIENT_REFUSED = re.compile(r"SHM refused stream retries: (\d+|n/a)")
+RE_SERVER_REFUSED = re.compile(r"SHM refused streams sent: (\d+|n/a)")
 
 # SHM/H2-1 profile values the equal arm raises UDS to (see ringbench Http2Parity.cs).
 EQUAL_STREAM_WINDOW = 32 * 1024 * 1024
@@ -155,46 +181,63 @@ SOCKETS_CONNECTION_WINDOW = 64 * 1024 * 1024   # SocketsHttpHandler constant, no
 SOCKETS_MAX_FRAME = 16384                       # SocketsHttpHandler always sends 16 KiB
 DEFAULT_RING = 64 * 1024 * 1024
 
+# Every place the transport spins or yields instead of blocking (the same text
+# as ringbench's spin.notes; src/Grpc.Net.SharedMemory/ENVIRONMENT_VARIABLES.md).
+SPIN_NOTES = (
+    "ring pre-wait spin: futex wait only, SHM_FUTEX_SPIN_ITERATIONS (unset/0 off; spin preset 'adaptive' = "
+    "2000-10000 Thread.SpinWait(1) iterations, starting at 3000, never below 2000); eventfd and Windows named "
+    "events never spin (Windows only with SHM_WIN_ALLOW_SPIN=1). Writer loop: SHM_WRITER_SPIN_ITERATIONS (0) "
+    "plus one Thread.Yield per idle->block transition on single-stream connections. ManualResetEventSlim "
+    "default SpinCount (35) on writer and flow-control waits. ReceiveStriper: each stripe thread blocks in "
+    "Task.GetAwaiter().GetResult() on WaitToReadAsync().AsTask(), and .NET's blocking Task wait spins briefly "
+    "(SpinWait) before it parks; no switch. Shutdown/connect-only spins and polls are listed in "
+    "ENVIRONMENT_VARIABLES.md.")
 
-class SystemCpu:
-    """Machine-wide CPU: busy percent of all logical CPUs between snapshots.
 
-    Windows: GetSystemTimes (kernel time includes idle). Linux: /proc/stat.
-    Snapshots are taken every 0.25 s during a client run and the window is cut
-    out afterwards, using the client's own log timestamps.
+HALF_DAY = 12 * 3600
+
+
+def _tod_now():
+    """Local seconds-of-day folded onto 12 h, the clock GrpcClient logs with."""
+    t = time.time()
+    lt = time.localtime(t)
+    return (lt.tm_hour % 12) * 3600 + lt.tm_min * 60 + lt.tm_sec + (t % 1)
+
+
+def _tod_offset(t, start):
+    """Seconds from START to T on the 12 h circle, in [-6 h, 6 h)."""
+    return ((t - start + HALF_DAY / 2) % HALF_DAY) - HALF_DAY / 2
+
+
+class Sampler:
+    """Samples, every 0.25 s during a client run: machine CPU (idle, total,
+    steal), the client's and the server's process CPU seconds and thread
+    counts. The measurement window is cut out afterwards using the client's
+    own log timestamps. Once, in the middle of the window, it also counts both
+    processes' eventfds and the segment's .fds.sock files (SHM wake read-back).
     """
 
-    @staticmethod
-    def snapshot():
-        try:
-            if sys.platform.startswith("win"):
-                idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
-                if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
-                    return None
-                return idle.value, kernel.value + user.value
-            with open("/proc/stat") as f:
-                for line in f:
-                    if line.startswith("cpu "):
-                        v = [int(x) for x in line.split()[1:9]]
-                        v += [0] * (8 - len(v))
-                        return v[3] + v[4], sum(v)
-        except Exception:
-            return None
-        return None
-
-    def __init__(self):
-        self.samples = []          # (local seconds-of-day mod 12 h, idle, total)
+    def __init__(self, client_pid, server_pid, duration, wake_scan_segment=None):
+        self.client_pid, self.server_pid, self.duration = client_pid, server_pid, duration
+        self.wake_scan_segment = wake_scan_segment
+        self.samples = []          # dicts: tod, mono, cpu (idle,total,steal), ccpu, scpu, cthr, sthr
+        self.warm_mono = None      # set by the client's output reader at "Finished warming up."
+        self.wake_scan = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
         while not self._stop.is_set():
-            snap = self.snapshot()
-            if snap:
-                t = time.time()
-                lt = time.localtime(t)
-                tod = (lt.tm_hour % 12) * 3600 + lt.tm_min * 60 + lt.tm_sec + (t % 1)
-                self.samples.append((tod, *snap))
+            self.samples.append({
+                "tod": _tod_now(), "mono": time.monotonic(), "cpu": gh.cpu_snapshot(),
+                "ccpu": gh.proc_cpu_seconds(self.client_pid), "scpu": gh.proc_cpu_seconds(self.server_pid),
+                "cthr": gh.proc_threads(self.client_pid), "sthr": gh.proc_threads(self.server_pid),
+            })
+            if (self.wake_scan_segment and self.wake_scan is None and self.warm_mono is not None
+                    and time.monotonic() >= self.warm_mono + self.duration / 2):
+                self.wake_scan = {"client": gh.count_eventfds(self.client_pid),
+                                  "server": gh.count_eventfds(self.server_pid),
+                                  "fds_socks": gh.count_fds_socks(self.wake_scan_segment)}
             self._stop.wait(0.25)
 
     def __enter__(self):
@@ -205,19 +248,31 @@ class SystemCpu:
         self._stop.set()
         self._thread.join(timeout=5)
 
-    def busy_percent(self, start_tod, seconds):
-        """Busy percent between the samples nearest start and start+seconds."""
+    def window(self, start_tod, seconds):
+        """Machine and process figures between the samples nearest start and
+        start+seconds: dict with system_cpu_percent, steal_pct,
+        process_cpu_cores, client_threads, server_threads (each may be None)."""
+        out = {"system_cpu_percent": None, "steal_pct": None, "process_cpu_cores": None,
+               "client_threads": None, "server_threads": None}
         if len(self.samples) < 2:
-            return None
+            return out
 
         def nearest(target):
-            return min(self.samples, key=lambda x: abs(((x[0] - target + 6 * 3600) % (12 * 3600)) - 6 * 3600))
+            return min(self.samples, key=lambda x: abs(_tod_offset(x["tod"], target)))
 
-        a, b = nearest(start_tod), nearest((start_tod + seconds) % (12 * 3600))
-        dt = b[2] - a[2]
-        if dt <= 0:
-            return None
-        return max(0.0, min(100.0, 100.0 * (1 - (b[1] - a[1]) / dt)))
+        a, b = nearest(start_tod), nearest((start_tod + seconds) % HALF_DAY)
+        w = gh.cpu_window(a["cpu"], b["cpu"])
+        if w is not None:
+            out["system_cpu_percent"] = w[0]
+            out["steal_pct"] = w[1]
+        dt = b["mono"] - a["mono"]
+        if dt > 0 and None not in (a["ccpu"], b["ccpu"], a["scpu"], b["scpu"]):
+            out["process_cpu_cores"] = ((b["ccpu"] - a["ccpu"]) + (b["scpu"] - a["scpu"])) / dt
+        inside = [x for x in self.samples if 0 <= _tod_offset(x["tod"], start_tod) <= seconds]
+        for key, name in (("cthr", "client_threads"), ("sthr", "server_threads")):
+            xs = [x[key] for x in inside if x[key] is not None]
+            out[name] = max(xs) if xs else None
+        return out
 
 
 # Raised on both client and server, matching ringbench. gRPC's default 4 MiB
@@ -236,17 +291,8 @@ def log(msg):
 
 
 def os_label():
-    if sys.platform.startswith("win"):
-        return "windows"
-    if sys.platform.startswith("linux"):
-        try:
-            v = Path("/proc/version").read_text(errors="ignore")
-            if "microsoft" in v.lower() or "wsl" in v.lower():
-                return "linux-wsl2"
-        except OSError:
-            pass
-        return "linux"
-    return sys.platform
+    # Stricter WSL detection than a substring of /proc/version (g3_host.is_wsl).
+    return gh.os_label()
 
 
 def cpu_name():
@@ -323,8 +369,29 @@ def kestrel_args(arm):
             "--h2HeaderTableSize", "0"]
 
 
+class ServerOutput:
+    """Drains the server's output after readiness so a full pipe can never
+    block it, keeping the latest SHM refused-streams count it printed."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.refused_sent = None     # latest value, None if never printed or n/a
+        self.counter_seen = False
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        try:
+            for line in self.proc.stdout:
+                m = RE_SERVER_REFUSED.search(line)
+                if m:
+                    self.counter_seen = True
+                    self.refused_sent = None if m.group(1) == "n/a" else int(m.group(1))
+        except (OSError, ValueError):
+            pass
+
+
 def start_server(dotnet, transport, endpoint, cell, ready_timeout=120):
-    """Returns (process, server log lines up to readiness)."""
+    """Returns (process, server log lines up to readiness, ServerOutput)."""
     limit = ["--maxMessageSize", str(MAX_MESSAGE_BYTES)]
     if transport == "shm":
         args = [dotnet, str(SERVER_DLL), "--shmSegmentName", endpoint] + limit
@@ -347,7 +414,7 @@ def start_server(dotnet, transport, endpoint, cell, ready_timeout=120):
 
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, text=True, bufsize=1,
-                            cwd=SERVER_DLL.parent)
+                            encoding="utf-8", errors="replace", cwd=SERVER_DLL.parent)
     deadline = time.time() + ready_timeout
     seen = []
     while time.time() < deadline:
@@ -373,8 +440,12 @@ def start_server(dotnet, transport, endpoint, cell, ready_timeout=120):
         time.sleep(0.5)
 
     # Keep draining server output so a full pipe can never block it.
-    threading.Thread(target=lambda: [None for _ in proc.stdout], daemon=True).start()
-    return proc, "".join(seen)
+    drain = ServerOutput(proc)
+    for line in seen:
+        m = RE_SERVER_REFUSED.search(line)
+        if m and not drain.counter_seen:
+            drain.refused_sent = None if m.group(1) == "n/a" else int(m.group(1))
+    return proc, "".join(seen), drain
 
 
 def stop_server(proc):
@@ -398,7 +469,11 @@ def client_env(arm):
     return env
 
 
-def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, duration):
+def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, duration, server, wake_ctx):
+    """One repetition: a fresh client process against SERVER ((process,
+    ServerOutput)). WAKE_CTX: {"configured": the preset's wake on this OS or
+    None for UDS, "server_eventfd_base": the server's eventfds before any
+    connection}."""
     # --preconnect: open every connection, all at once, before the scenario
     # and report how long it took (recorded as "connect", not in latency).
     if cell["model"] == "clients":
@@ -424,12 +499,38 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
 
     # Opening 1000 SHM connections takes most of a minute on Windows.
     budget = (warmup + duration) * 3 + 120 + (cell["conc"] * 0.25 if cell["model"] == "clients" else 0)
-    with SystemCpu() as cpu:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=budget,
-                           stdin=subprocess.DEVNULL, cwd=CLIENT_DLL.parent, env=client_env(cell["arm"]))
-    out = r.stdout + r.stderr
+    server_proc, server_out = server
+    shm = transport == "shm"
+    linux_wake = shm and wake_ctx.get("configured") in ("eventfd", "futex")
+    refused_before = server_out.refused_sent if shm else None
+    started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            text=True, bufsize=1, encoding="utf-8", errors="replace",
+                            cwd=CLIENT_DLL.parent, env=client_env(cell["arm"]))
+    lines = []
+    warm_utc = []
+    with Sampler(proc.pid, server_proc.pid, duration, endpoint if linux_wake else None) as sampler:
+        def read():
+            for line in proc.stdout:
+                lines.append(line)
+                if sampler.warm_mono is None and "Finished warming up." in line:
+                    sampler.warm_mono = time.monotonic()
+                    warm_utc.append(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            returncode = proc.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            raise
+        finally:
+            reader.join(timeout=10)
+    out = "".join(lines)
     warmed = RE_WARMED.findall(out)
-    sys_cpu = cpu.busy_percent(_clock(*warmed[0]), duration) if warmed else None
+    win = (sampler.window(_clock(*warmed[0]), duration) if warmed else
+           {"system_cpu_percent": None, "steal_pct": None, "process_cpu_cores": None,
+            "client_threads": None, "server_threads": None})
 
     errors = in_window_errors(out, warmup, duration)
     if errors:
@@ -439,10 +540,43 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
     rps = RE_RPS.findall(out)
     mean = RE_MEAN.findall(out)
     pct = {int(p): float(v) for p, v in RE_PCT.findall(out)}
-    if r.returncode != 0 or not rps or not mean or 50 not in pct:
+    if returncode != 0 or not rps or not mean or 50 not in pct:
         tail = out.strip().splitlines()[-6:]
-        raise RuntimeError(f"client exit {r.returncode}: " + " | ".join(tail))
+        raise RuntimeError(f"client exit {returncode}: " + " | ".join(tail))
 
+    # Refused streams: the client's own count (fresh process per repetition)
+    # and the server's count over this repetition. The server prints changes
+    # every 250 ms; give it time to print the last one.
+    received = sent = None
+    if shm:
+        m = RE_CLIENT_REFUSED.search(out)
+        received = int(m.group(1)) if m and m.group(1) != "n/a" else None
+        time.sleep(0.6)
+        after = server_out.refused_sent
+        sent = after - refused_before if after is not None and refused_before is not None else None
+
+    wake = None
+    if shm:
+        configured = wake_ctx.get("configured")
+        if configured == "windows-named-event" or not linux_wake:
+            wake = {"configured": configured, "observed": configured}
+        else:
+            scan = sampler.wake_scan or {}
+            m = RE_CLIENT_EVENTFD_BASE.search(out)
+            client_base = int(m.group(1)) if m else 0
+            server_base = wake_ctx.get("server_eventfd_base")
+            cd = scan["client"] - client_base if scan.get("client") is not None else None
+            sd = (scan["server"] - server_base
+                  if scan.get("server") is not None and server_base is not None else None)
+            conns = cell["conc"] if cell["model"] == "clients" else 1
+            wake = {"configured": configured,
+                    "observed": gh.observe_wake(configured, conns, cd, sd, scan.get("fds_socks")),
+                    "client_eventfd_fds_delta": cd, "server_eventfd_fds_delta": sd,
+                    "fds_sock_files": scan.get("fds_socks"), "connections": conns,
+                    "method": "eventfd fds in /proc/<pid>/fd (client baseline before connect, server baseline "
+                              "after start) and .fds.sock files in /dev/shm, counted mid-window"}
+
+    sys_cpu = win["system_cpu_percent"]
     h2 = RE_CLIENT_H2.search(out)
     conn = RE_CONNECT.search(out)
     return {
@@ -456,6 +590,14 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
         "mean": float(mean[-1]) * 1000.0,
         "rps": float(rps[-1].replace(",", "")),
         "system_cpu_percent": sys_cpu,
+        "steal_pct": win["steal_pct"],
+        "process_cpu_cores": win["process_cpu_cores"],
+        "client_threads": win["client_threads"],
+        "server_threads": win["server_threads"],
+        "wake": wake,
+        "refused_streams_sent": sent,
+        "refused_streams_received": received,
+        "utc": warm_utc[0] if warm_utc else started_utc,
         "client_h2": h2.groups() if h2 else None,
     }
 
@@ -464,10 +606,24 @@ def run_client(dotnet, transport, endpoint, scenario, payload, cell, warmup, dur
 # Matrix
 # ---------------------------------------------------------------------------
 
+def shm_fair_max_frame():
+    """SHM_FAIR_MAX_FRAME as the library reads it (a positive integer), else None."""
+    try:
+        v = int(os.environ.get("SHM_FAIR_MAX_FRAME", ""))
+        return v if v > 0 else None
+    except ValueError:
+        return None
+
+
 def http2_block(transport, cell, server_log, client_h2):
     """Effective HTTP/2 settings per direction, read back where possible."""
     if transport == "shm":
+        # Largest DATA payload the writer emits: min(ring/3, 2^24-1, SHM_FAIR_MAX_FRAME),
+        # as ringbench's Http2Parity.Describe (ShmConstants.FairMaxFramePayload).
         frame = min(cell["ring"] // 3, MAX_FRAME_24)
+        fair = shm_fair_max_frame()
+        if fair is not None:
+            frame = min(frame, fair)
         d = {"stream_window": EQUAL_STREAM_WINDOW, "connection_window": 2**31 - 1, "max_frame": frame}
         return {"client_to_server": d, "server_to_client": dict(d),
                 "max_concurrent_streams_per_connection": MAX_STREAMS, "hpack_dynamic_table": 0,
@@ -496,12 +652,42 @@ def median(xs):
     return statistics.median(xs) if xs else None
 
 
-def build_run(workload, transport, payload, cell, opt, samples, server_log):
+def rep_detail(x, block, err=None):
+    """One repetitions_detail item (Go field names) from a run_client sample."""
+    sys_cpu = x["system_cpu_percent"]
+    busy = round(sys_cpu / 100 * gh.logical_cpus(), 3) if sys_cpu is not None else None
+    own = x.get("process_cpu_cores")
+    other, flags = gh.rep_quiescence(busy, own, block)
+    d = {
+        "p50_us": round(x["p50"], 3), "p99_us": round(x["p99"], 3), "rps": round(x["rps"], 1),
+        "utc": x["utc"], "block": block["block"] if block else None,
+        "system_cpu_percent": round(sys_cpu, 3) if sys_cpu is not None else None,
+        "system_cpu_busy_cores": busy,
+        "steal_pct": round(x["steal_pct"], 3) if x.get("steal_pct") is not None else None,
+        "process_cpu_cores": round(own, 3) if own is not None else None,
+        "baseline_busy_cores": block.get("baseline_busy_cores") if block else None,
+        "other_busy_cores": other,
+        "anchor_drift_pct": (block.get("anchor") or {}).get("drift_pct") if block else None,
+        "flags": flags,
+        "client_threads": x.get("client_threads"), "server_threads": x.get("server_threads"),
+        "wake": x.get("wake"),
+        "refused_streams_sent": x.get("refused_streams_sent"),
+        "refused_streams_received": x.get("refused_streams_received"),
+    }
+    if err:
+        d["err"] = err
+    return d
+
+
+def build_run(workload, transport, payload, cell, opt, samples, server_log, details, wake_configured):
+    """SAMPLES are the repetitions kept (medians); DETAILS every measured
+    repetition including any rejected by the wake check (with err)."""
     rps = median([x["rps"] for x in samples])
     h2 = http2_block(transport, cell, server_log, next((x["client_h2"] for x in samples if x["client_h2"]), None))
     cpu = [x["system_cpu_percent"] for x in samples if x["system_cpu_percent"] is not None]
     sys_cpu = round(median(cpu), 3) if cpu else None
     shm = transport == "shm"
+    kept = [d for d in details if not d.get("err")]
     return {
         "workload": workload, "transport": transport,
         "payload_bytes": payload, "concurrency": cell["conc"],
@@ -524,6 +710,10 @@ def build_run(workload, transport, payload, cell, opt, samples, server_log):
         "max_frame_bytes": h2["client_to_server"]["max_frame"],
         "http2": h2,
         "connect": connect_block(samples),
+        # Round 4: host quiescence, wake read-back, refused streams (Go names).
+        **gh.run_host_fields(kept),
+        "wake": gh.run_wake(wake_configured if shm else None, kept) if shm else None,
+        "repetitions_detail": details,
     }
 
 
@@ -574,6 +764,10 @@ def main():
     ap.add_argument("--no-resume", action="store_true")
     ap.add_argument("--shm-profile", default="default",
                     help="SHM preset from shm_profiles.json; its SHM_* variables and no others must be set")
+    ap.add_argument("--host-note", default="",
+                    help="free text about the host recorded as host_note (e.g. the VM size)")
+    ap.add_argument("--block-info", type=Path,
+                    help="the blocks[] item run_g3_matrix.sh wrote for this block (baseline and anchor)")
     opt = ap.parse_args()
 
     # Both arms run SHM under one named preset (default: library defaults).
@@ -586,18 +780,38 @@ def main():
         if not dll.exists():
             sys.exit(f"missing {dll} - build it first (Release)")
 
+    # The processes run with cwd = the app directories, so a relative dotnet
+    # path would resolve against those and fail every cell: make it absolute.
+    if os.sep in opt.dotnet or "/" in opt.dotnet:
+        opt.dotnet = str(Path(opt.dotnet).resolve())
+    else:
+        opt.dotnet = shutil.which(opt.dotnet) or opt.dotnet
+    toolchain = dotnet_version(opt.dotnet)
+    if toolchain == "unknown":
+        sys.exit(f"refusing to run: cannot run '{opt.dotnet}' (toolchain unknown)")
+
+    block = gh.load_block(opt.block_info)
+    if opt.block_info and block is None:
+        log(f"WARNING: --block-info {opt.block_info} unreadable; repetitions carry no block")
+    wake_configured = gh.configured_wake(shm_profile["wake_mechanism"], gh.current_os())
+
     sha = opt.commit or git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--untracked-files=no")) and not opt.commit
     meta = {
         "schema": SCHEMA, "lang": "dotnet",
         "harness": "perf/benchmarkapps (upstream GrpcClient + GrpcAspNetCoreServer)",
         "commit": sha, "dirty": dirty,
-        "toolchain": dotnet_version(opt.dotnet),
+        "toolchain": toolchain,
         "os": os_label(), "arch": "amd64" if platform.machine().lower() in ("amd64", "x86_64") else platform.machine().lower(),
         "cpu": cpu_name(), "cores": os.cpu_count(), "threads": os.cpu_count(),
+        "host_kind": gh.host_kind(),
+        "host_note": opt.host_note,
         "arm": opt.arm,
         "process_model": "separate",
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "throughput_unit": gh.THROUGHPUT_UNIT,
+        "quiescence": dict(gh.QUIESCENCE),
+        "baseline_quiet_rule": gh.BASELINE_QUIET_RULE,
         "concurrency_models": {
             "multiplexed": "GrpcClient -c 1 --streams N: one connection, N concurrent calls; SHM single-stream "
                            "off; above 100 calls the excess queue for stream slots on both transports",
@@ -611,9 +825,15 @@ def main():
         "shm_profile": {k: shm_profile[k] for k in ("name", "env", "in_shm_h2_profile", "description")},
         "spin": {k: os.environ.get(k) for k in ("SHM_WRITER_SPIN_ITERATIONS", "SHM_WIN_ALLOW_SPIN",
                                                  "SHM_EVENTFD_WAKE", "SHM_FUTEX_SPIN_ITERATIONS")}
-                | {"note": "exactly the SHM_* variables of shm_profile (enforced); see ringbench results for detail"},
-        "system_cpu_method": ("GetSystemTimes" if sys.platform.startswith("win") else "/proc/stat")
-                             + ", busy percent of all logical CPUs over the measurement window",
+                | {"wake_mechanism": wake_configured,
+                   "note": "exactly the SHM_* variables of shm_profile (enforced); see ringbench results for detail",
+                   "notes": SPIN_NOTES},
+        "system_cpu_method": (gh.SYSTEM_CPU_METHOD_WINDOWS if sys.platform.startswith("win")
+                              else gh.SYSTEM_CPU_METHOD_LINUX),
+        "process_cpu_method": ("client and server process CPU (utime+stime from /proc/<pid>/stat; Windows: psutil "
+                               "if installed, else null) sampled every 0.25 s by this driver over the measurement "
+                               "window; other_busy_cores = system_cpu_busy_cores - process_cpu_cores"),
+        "blocks": [],
         "runs": [], "complete": False,
     }
 
@@ -629,6 +849,7 @@ def main():
             sys.exit(f"refusing to resume {opt.out}: measured on '{prev['toolchain']}', now '{meta['toolchain']}'")
         meta["started_utc"] = prev.get("started_utc", meta["started_utc"])
         meta["blocks_started_utc"] = prev.get("blocks_started_utc", [])
+        meta["blocks"] = prev.get("blocks", [])
         # Provenance notes added between runs must survive a resume.
         if prev.get("remeasured"):
             meta["remeasured"] = prev["remeasured"]
@@ -646,7 +867,12 @@ def main():
         log(f"resuming: {len(done)} cell(s) already measured")
 
     meta.setdefault("blocks_started_utc", []).append(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    log(f"official harness  commit={sha[:12]} dirty={dirty} os={meta['os']} {meta['toolchain']}")
+    if block and not any(b.get("block") == block.get("block") for b in meta["blocks"]):
+        meta["blocks"].append(block)
+    log(f"official harness  commit={sha[:12]} dirty={dirty} os={meta['os']} host={meta['host_kind']} "
+        f"{meta['toolchain']}")
+    runs_added = 0
+    server_failures = 0
     transports = opt.transports.split(",")
     workloads = opt.workloads.split(",")
     payloads = [int(x) for x in opt.payloads.split(",")]
@@ -690,18 +916,36 @@ def main():
                                          else DEFAULT_RING)}
                         endpoint = f"official_{transport}_{uuid.uuid4().hex[:12]}"
                         samples = []
+                        details = []
                         server = None
                         server_log = ""
                         try:
-                            server, server_log = start_server(opt.dotnet, transport, endpoint, cell)
+                            server, server_log, server_out = start_server(opt.dotnet, transport, endpoint, cell)
+                            wake_ctx = {"configured": wake_configured if transport == "shm" else None,
+                                        "server_eventfd_base": (gh.count_eventfds(server.pid)
+                                                                if transport == "shm" else None)}
                             for rep in range(opt.reps):
                                 try:
                                     x = run_client(opt.dotnet, transport, endpoint, SCENARIOS[workload],
-                                                   payload, cell, opt.warmup, opt.duration)
-                                    samples.append(x)
+                                                   payload, cell, opt.warmup, opt.duration,
+                                                   (server, server_out), wake_ctx)
+                                    err = gh.wake_failure(x["wake"])
+                                    d = rep_detail(x, block, err)
+                                    details.append(d)
                                     cpu = x["system_cpu_percent"]
                                     log(f"  {key} rep{rep + 1}: p50={x['p50']:.1f}us p99={x['p99']:.1f}us "
-                                        f"rps={x['rps']:.0f} cpu={'n/a' if cpu is None else f'{cpu:.1f}%'}")
+                                        f"rps={x['rps']:.0f} cpu={'n/a' if cpu is None else f'{cpu:.1f}%'}"
+                                        f"{' steal=%.1f%%' % x['steal_pct'] if x.get('steal_pct') is not None else ''}"
+                                        f" other={d['other_busy_cores']}"
+                                        f"{' wake=' + x['wake']['observed'] if x.get('wake') else ''}"
+                                        f"{' flags=' + ','.join(d['flags']) if d['flags'] else ''}")
+                                    if err:
+                                        # The connections are the cell's: a
+                                        # fallback will not heal on the next rep.
+                                        log(f"  {key} rep{rep + 1}: FAILED ({err})")
+                                        skipped.append(f"{key} rep{rep + 1}: {err}")
+                                        break
+                                    samples.append(x)
                                 except Exception as e:
                                     why = ("timed out" if isinstance(e, subprocess.TimeoutExpired)
                                            else str(e))[:300]
@@ -715,6 +959,7 @@ def main():
                         except Exception as e:
                             log(f"  {key}: server FAILED ({str(e)[:200]})")
                             skipped.append(f"{key}: server: {str(e)[:300]}")
+                            server_failures += 1
                         finally:
                             if server is not None:
                                 stop_server(server)
@@ -727,13 +972,20 @@ def main():
                                     pass
 
                         if samples:
-                            meta["runs"].append(build_run(workload, transport, payload, cell, opt, samples, server_log))
+                            meta["runs"].append(build_run(workload, transport, payload, cell, opt, samples,
+                                                          server_log, details, wake_configured))
+                            runs_added += 1
                         write(meta, opt.out)
 
     meta["complete"] = True
     write(meta, opt.out)
     log(f"wrote {len(meta['runs'])} cells to {opt.out} "
         f"({len(meta.get('skipped', []))} skipped entr(ies))")
+    if runs_added == 0 and server_failures:
+        # Every attempted cell lost its server (e.g. a dotnet that cannot be
+        # started): fail loudly instead of a silent, empty block.
+        log(f"ERROR: this block produced 0 runs; {server_failures} server start(s) failed")
+        sys.exit(3)
 
 
 if __name__ == "__main__":

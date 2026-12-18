@@ -225,6 +225,11 @@ for (int i = 0; i < args.Length; i++)
     // SHM preset (benchmark-shm/shm_profiles.json); client and server alike.
     if (args[i] == "--shm-profile")
         matrixOptions.ShmProfileName = args[++i].ToLowerInvariant();
+    // Round 4: host note and the block's baseline/anchor (run_g3_matrix.sh).
+    if (args[i] == "--host-note")
+        matrixOptions.HostNote = args[++i];
+    if (args[i] == "--matrix-block-info")
+        matrixOptions.BlockInfoPath = args[++i];
     if (args[i] == "--matrix-models")
         matrixOptions.Models = SplitCsv(args[++i]);
     if (args[i] == "--matrix-clients-ring-bytes")
@@ -971,6 +976,20 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
     var channels = new List<GrpcChannel>();
     try
     {
+        // Wake read-back baseline (Linux): both processes' eventfds before
+        // any connection of this cell exists. The server announces readiness
+        // before it accepts; data segments (and their eventfds) only appear
+        // per accepted connection.
+        int? clientEventfdBase = null, serverEventfdBase = null;
+        if (OperatingSystem.IsLinux())
+        {
+            var readyBy = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (!ServerReports.IsReady(serverProcess.Id) && !serverProcess.HasExited && DateTime.UtcNow < readyBy)
+                await Task.Delay(20).ConfigureAwait(false);
+            clientEventfdBase = HostProbe.EventfdCount(Environment.ProcessId);
+            serverEventfdBase = serverProcess.HasExited ? null : HostProbe.EventfdCount(serverProcess.Id);
+        }
+
         GrpcChannel NewChannel() => GrpcChannel.ForAddress("http://localhost", MatrixChannelOptions(
             new ShmControlHandler(segmentName, new ShmClientTransportOptions
             {
@@ -995,7 +1014,13 @@ async Task<BenchEnv> StartShmMatrixEnv(MatrixCell cell)
             Segment.TryRemoveSegment(segmentName);
             Segment.TryRemoveSegment(segmentName + "_ctl");
             Segment.TryRemoveSegmentsByPrefix(segmentName);
-        }, serverProcess) { Connect = connect };
+        }, serverProcess)
+        {
+            Connect = connect,
+            ShmSegmentBase = segmentName,
+            ClientEventfdBase = clientEventfdBase,
+            ServerEventfdBase = serverEventfdBase,
+        };
     }
     catch
     {
@@ -1114,6 +1139,8 @@ static Process StartServerProcess(string transport, int? port = null, string? se
     {
         if (!string.IsNullOrWhiteSpace(e.Data))
         {
+            // Readiness and the REFUSED_STREAM count (matrix cells).
+            ServerReports.Observe(process.Id, e.Data);
             Console.WriteLine($"[SRV] {e.Data}");
         }
     };
@@ -1137,6 +1164,7 @@ static Process StartServerProcess(string transport, int? port = null, string? se
 
 static async Task StopServerProcessAsync(Process process)
 {
+    try { ServerReports.Forget(process.Id); } catch { }
     try
     {
         if (!process.HasExited)
@@ -1412,6 +1440,27 @@ static async Task RunServerModeAsync(string transport, int port, string? segment
         });
 
     Console.WriteLine($"[SERVER] SHM ready on segment: {segmentName}");
+    // REFUSED_STREAM frames this server has sent, printed at start and on every
+    // change (polled every 250 ms; "n/a" if the transport has no counter). The
+    // matrix client reads it per repetition (ServerReports in HostProbe.cs).
+    _ = Task.Run(async () =>
+    {
+        long? last = null;
+        bool first = true;
+        while (!cts.IsCancellationRequested)
+        {
+            var now = HostProbe.RefusedStreamsSent();
+            if (first || now != last)
+            {
+                Console.WriteLine("SHM refused streams sent: " +
+                    (now is { } n ? n.ToString(CultureInfo.InvariantCulture) : "n/a"));
+                first = false;
+                last = now;
+            }
+            try { await Task.Delay(250, cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+        }
+    });
     try
     {
         await server.RunAsync(cts.Token).ConfigureAwait(false);
@@ -2097,6 +2146,11 @@ sealed class BenchEnv : IAsyncDisposable
     public Process? ServerProcess { get; }
     /// <summary>How opening the connections went (ConnectAllAsync); matrix cells only.</summary>
     public Dictionary<string, object?>? Connect { get; init; }
+    /// <summary>SHM matrix cells: the segment base name (its .fds.sock files are counted).</summary>
+    public string? ShmSegmentBase { get; init; }
+    /// <summary>SHM matrix cells on Linux: eventfds of the client and the server process before any connection.</summary>
+    public int? ClientEventfdBase { get; init; }
+    public int? ServerEventfdBase { get; init; }
     private readonly Func<Task> _cleanup;
 
     public BenchEnv(string transport, BenchmarkService.BenchmarkServiceClient client, GrpcChannel channel, Func<Task> cleanup, Process? serverProcess = null)
