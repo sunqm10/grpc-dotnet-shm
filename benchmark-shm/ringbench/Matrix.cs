@@ -1049,9 +1049,9 @@ static class MatrixRunner
         ["ring_wait_adaptive_spin"] = RingSpinState(),
         ["single_stream_idle_yield"] = "one Thread.Yield per writer idle->block transition, only on single-stream connections (clients model)",
         ["mres_default_spin"] = ".NET ManualResetEventSlim default SpinCount (35) on writer/flow-control waits; no switch",
-        ["receive_striper_task_wait"] = "ReceiveStriper stripe threads block in Task.GetAwaiter().GetResult() on " +
-                                        "WaitToReadAsync().AsTask(); .NET's blocking Task wait spins briefly (SpinWait) " +
-                                        "before it parks; no switch",
+        ["receive_striper_task_wait"] = "off by default (no stripe threads; SHM_RECEIVE_STRIPER=1 enables them): stripe " +
+                                        "threads block in Task.GetAwaiter().GetResult() on WaitToReadAsync().AsTask(); " +
+                                        ".NET's blocking Task wait spins briefly (SpinWait) before it parks",
         ["deferred_frame_wait"] = "blocks until a window update, refund, cancel or stream removal (no busy wait)",
         ["notes"] = SpinNotes,
     };
@@ -1062,9 +1062,9 @@ static class MatrixRunner
         "2000-10000 Thread.SpinWait(1) iterations, starting at 3000, never below 2000); eventfd and Windows named " +
         "events never spin (Windows only with SHM_WIN_ALLOW_SPIN=1). Writer loop: SHM_WRITER_SPIN_ITERATIONS (0) " +
         "plus one Thread.Yield per idle->block transition on single-stream connections. ManualResetEventSlim " +
-        "default SpinCount (35) on writer and flow-control waits. ReceiveStriper: each stripe thread blocks in " +
-        "Task.GetAwaiter().GetResult() on WaitToReadAsync().AsTask(), and .NET's blocking Task wait spins briefly " +
-        "(SpinWait) before it parks; no switch. Shutdown/connect-only spins and polls are listed in " +
+        "default SpinCount (35) on writer and flow-control waits. ReceiveStriper: off by default (SHM_RECEIVE_STRIPER=1 " +
+        "enables it); when on, each stripe thread blocks in Task.GetAwaiter().GetResult() on WaitToReadAsync().AsTask(), " +
+        "and .NET's blocking Task wait spins briefly (SpinWait) before it parks. Shutdown/connect-only spins and polls are listed in " +
         "ENVIRONMENT_VARIABLES.md.";
 
     static string RingSpinState()

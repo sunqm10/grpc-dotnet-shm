@@ -223,8 +223,15 @@ in `benchmark-shm/g3_host.py`, the same as Go's):
   `anchor_drift`, `baseline_wait_timeout`), `client_threads` /
   `server_threads` (largest thread count sampled, Linux), `wake`
   (`configured` / `observed`, SHM only) and `refused_streams_sent` /
-  `refused_streams_received`. Runs carry the medians (`max` for refused
-  streams), `rps`, `host_flags` and `host_flagged_reps`.
+  `refused_streams_received`, and in ringbench `ring_lag_bytes` (the largest
+  WriteIdx - ReadIdx left on any ring of the cell's SHM connections within
+  1 s after the window's traffic stopped; anything but 0 is flagged
+  `ring_lag`: consumed bytes that were never published). Runs carry the
+  medians (`max` for refused streams), `rps`, `host_flags` and
+  `host_flagged_reps`.
+- UDS servers (ringbench, perf GrpcAspNetCoreServer) listen with an accept
+  backlog of 4096 (capped by `net.core.somaxconn`, as Go listens): with
+  Kestrel's default 512, 1000 clients dialing at once failed with EAGAIN.
 - `wake.observed` (Linux SHM): eventfd descriptors of the client and server
   processes, against a baseline before the connections, plus the segment's
   `.fds.sock` files; at least 2 eventfds per connection in each process and
@@ -256,9 +263,10 @@ in `benchmark-shm/g3_host.py`, the same as Go's):
   and Go `spin` presets differ (Go: adaptive spin of at most 2,000 iterations
   on its eventfd wake): compare each with its own language's default, not
   with each other cell by cell.
-- **Not switchable:** the ReceiveStriper threads wait on a `Task`
-  (`GetAwaiter().GetResult()`), and .NET's blocking `Task` wait spins briefly
-  before it parks. Every file's `spin.notes` lists the spin sources.
+- **ReceiveStriper:** off by default since round 4 (D9: it made multiplexed
+  c100 2-3x slower than UDS); with `SHM_RECEIVE_STRIPER=1` its threads wait
+  on a `Task` (`GetAwaiter().GetResult()`), which spins briefly before it
+  parks. Every file's `spin.notes` lists the spin sources.
 
 ## Scaling costs measured along the way
 
